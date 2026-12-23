@@ -1,0 +1,29 @@
+[package]
+name = "a-spike"
+version = "0.0.1"
+edition = "2021"
+publish = false
+
+[[bin]]
+name = "a"
+path = "src/main.rs"
+
+[[bin]]
+name = "drive"
+path = "src/bin/drive.rs"
+
+[dependencies]
+anyhow = "1"
+portable-pty = "0.9"
+vt100 = "0.16"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+  "Win32_Foundation",
+  "Win32_System_Console",
+  "Win32_Storage_FileSystem",
+  "Win32_UI_Input_KeyboardAndMouse",
+] }
+
+[profile.release]
+opt-level = 3
