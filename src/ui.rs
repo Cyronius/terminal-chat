@@ -1,0 +1,362 @@
+use anyhow::Result;
+use crossterm::event::{poll, read, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::terminal;
+use std::io::{stdout, IsTerminal, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, Once};
+use std::time::Duration;
+
+pub const BRAND: &str = "\x1b[1;30;46m A \x1b[0m";
+const DIM: &str = "\x1b[2m";
+const BOLD: &str = "\x1b[1m";
+const ACCENT: &str = "\x1b[36m";
+const OFF: &str = "\x1b[0m";
+
+pub struct Row {
+    pub heading: &'static str,
+    pub text: String,
+    pub note: String,
+}
+
+pub fn row(heading: &'static str, text: impl Into<String>, note: impl Into<String>) -> Row {
+    Row { heading, text: text.into(), note: note.into() }
+}
+
+pub struct List<'a> {
+    title: &'a str,
+    rows: &'a [Row],
+    marks: Option<Vec<bool>>,
+    filter: String,
+    at: usize,
+}
+
+impl<'a> List<'a> {
+    fn shown(&self) -> Vec<usize> {
+        let words: Vec<String> = self.filter.to_lowercase().split_whitespace().map(String::from).collect();
+        let hit = |r: &Row| {
+            let t = format!("{} {} {}", r.heading, r.text, r.note).to_lowercase();
+            words.iter().all(|w| t.contains(w))
+        };
+        (0..self.rows.len()).filter(|i| hit(&self.rows[*i])).collect()
+    }
+
+    fn frame(&self, width: usize, height: usize) -> Vec<String> {
+        let shown = self.shown();
+        let mut lines = vec![format!("{BRAND} {BOLD}{}{OFF}", self.title), String::new()];
+        let room = height.saturating_sub(8).clamp(3, 16);
+        let first = self.at.saturating_sub(room - 1).min(shown.len().saturating_sub(room));
+        let wide = shown.iter().map(|i| visible(&self.rows[*i].text)).max().unwrap_or(0).min(width / 2);
+        let mut heading = "";
+        for (n, i) in shown.iter().enumerate().skip(first).take(room) {
+            let r = &self.rows[*i];
+            if r.heading != heading {
+                heading = r.heading;
+                lines.push(format!("  {DIM}{heading}{OFF}"));
+            }
+            let here = n == self.at;
+            let mark = match &self.marks {
+                Some(m) if m[*i] => "[x] ",
+                Some(_) => "[ ] ",
+                None => "",
+            };
+            let text = clip(&r.text, wide);
+            let pad = " ".repeat(wide.saturating_sub(visible(&text)));
+            let (arrow, color) = if here { (">", ACCENT) } else { (" ", "") };
+            lines.push(format!("{color}{arrow} {mark}{text}{OFF}{pad}  {DIM}{}{OFF}", r.note));
+        }
+        if shown.is_empty() {
+            lines.push(format!("  {DIM}nothing matches{OFF}"));
+        } else if shown.len() > room {
+            lines.push(format!("  {DIM}{} of {}{OFF}", self.at + 1, shown.len()));
+        }
+        lines.push(String::new());
+        let keys = match (&self.marks, self.filter.is_empty()) {
+            (Some(_), _) => "Up/Down: move   Space: select   Enter: continue   Esc: back".to_string(),
+            (None, true) => "Up/Down: move   Type: filter   Enter: choose   Esc: back".to_string(),
+            (None, false) => format!("Filter: {}{OFF}{DIM}   Enter: choose   Esc: remove the filter", self.filter),
+        };
+        lines.push(format!("{DIM}{keys}{OFF}"));
+        lines.iter().map(|l| clip(l, width.saturating_sub(1))).collect()
+    }
+
+    // Some(Some(..)) is an answer, Some(None) means back, None means go on.
+    fn key(&mut self, k: KeyEvent) -> Option<Option<Vec<usize>>> {
+        let shown = self.shown();
+        match k.code {
+            KeyCode::Up => self.at = self.at.checked_sub(1).unwrap_or(shown.len().saturating_sub(1)),
+            KeyCode::Down => self.at = if self.at + 1 < shown.len() { self.at + 1 } else { 0 },
+            KeyCode::PageUp => self.at = self.at.saturating_sub(10),
+            KeyCode::PageDown => self.at = (self.at + 10).min(shown.len().saturating_sub(1)),
+            KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => return Some(None),
+            KeyCode::Esc if !self.filter.is_empty() => {
+                self.filter.clear();
+                self.at = 0;
+            }
+            KeyCode::Esc => return Some(None),
+            KeyCode::Enter => {
+                let here = *shown.get(self.at)?;
+                let picked: Vec<usize> = match &self.marks {
+                    Some(m) => (0..m.len()).filter(|i| m[*i]).collect(),
+                    None => vec![here],
+                };
+                return Some(Some(if picked.is_empty() { vec![here] } else { picked }));
+            }
+            KeyCode::Char(' ') if self.marks.is_some() => {
+                let here = *shown.get(self.at)?;
+                if let Some(m) = &mut self.marks {
+                    m[here] = !m[here];
+                }
+            }
+            KeyCode::Char(c) if self.marks.is_none() => {
+                self.filter.push(c);
+                self.at = 0;
+            }
+            KeyCode::Backspace => {
+                self.filter.pop();
+                self.at = 0;
+            }
+            _ => {}
+        }
+        None
+    }
+}
+
+struct Raw;
+
+impl Raw {
+    fn enter() -> Result<Raw> {
+        terminal::enable_raw_mode()?;
+        Ok(Raw)
+    }
+}
+
+impl Drop for Raw {
+    fn drop(&mut self) {
+        print!("\x1b[?25h");
+        let _ = stdout().flush();
+        let _ = terminal::disable_raw_mode();
+    }
+}
+
+// Looks for Esc or Ctrl+C while something else runs.
+pub struct Watch {
+    pub stop: Arc<AtomicBool>,
+    end: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+    _raw: Raw,
+}
+
+impl Watch {
+    pub fn start() -> Result<Watch> {
+        let _raw = Raw::enter()?;
+        let (stop, end) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+        let (s, e) = (stop.clone(), end.clone());
+        let thread = std::thread::spawn(move || {
+            while !e.load(Ordering::Relaxed) {
+                if !poll(Duration::from_millis(40)).unwrap_or(false) {
+                    continue;
+                }
+                if let Ok(Event::Key(k)) = read() {
+                    let ctrl_c = k.code == KeyCode::Char('c') && k.modifiers.contains(KeyModifiers::CONTROL);
+                    if k.kind != KeyEventKind::Release && (k.code == KeyCode::Esc || ctrl_c) {
+                        s.store(true, Ordering::Relaxed);
+                    }
+                }
+            }
+        });
+        Ok(Watch { stop, end, thread: Some(thread), _raw })
+    }
+}
+
+impl Drop for Watch {
+    fn drop(&mut self) {
+        self.end.store(true, Ordering::Relaxed);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+pub fn choose(title: &str, rows: &[Row], start: usize) -> Result<Option<usize>> {
+    let list = List { title, rows, marks: None, filter: String::new(), at: start };
+    Ok(show(list)?.map(|v| v[0]))
+}
+
+pub fn check(title: &str, rows: &[Row], marks: Vec<bool>) -> Result<Option<Vec<usize>>> {
+    let at = marks.iter().position(|m| *m).unwrap_or(0);
+    show(List { title, rows, marks: Some(marks), filter: String::new(), at })
+}
+
+fn show(mut list: List) -> Result<Option<Vec<usize>>> {
+    let _raw = Raw::enter()?;
+    let mut out = stdout();
+    let mut drawn = 0;
+    loop {
+        let (w, h) = terminal::size()?;
+        let lines = list.frame(w as usize, h as usize);
+        write!(out, "\x1b[?25l{}{}", erase(drawn), lines.join("\r\n"))?;
+        out.flush()?;
+        drawn = lines.len();
+        let answer = match read()? {
+            Event::Key(k) if k.kind != KeyEventKind::Release => list.key(k),
+            _ => None,
+        };
+        if let Some(a) = answer {
+            write!(out, "{}", erase(drawn))?;
+            out.flush()?;
+            return Ok(a);
+        }
+    }
+}
+
+fn erase(lines: usize) -> String {
+    match lines {
+        0 => String::new(),
+        1 => "\r\x1b[J".into(),
+        n => format!("\r\x1b[{}A\x1b[J", n - 1),
+    }
+}
+
+pub fn line(prompt: &str, hidden: bool) -> Result<Option<String>> {
+    let _raw = Raw::enter()?;
+    let mut out = stdout();
+    let mut text = String::new();
+    loop {
+        let shown = if hidden { "*".repeat(text.chars().count()) } else { text.clone() };
+        let gap = if prompt.is_empty() { "" } else { " " };
+        let room = (terminal::size()?.0 as usize).saturating_sub(visible(prompt) + 7).max(1);
+        let skip = shown.chars().count().saturating_sub(room);
+        let tail: String = shown.chars().skip(skip).collect();
+        write!(out, "\r\x1b[K{BRAND} {prompt}{gap}{tail}")?;
+        out.flush()?;
+        let Event::Key(k) = read()? else { continue };
+        if k.kind == KeyEventKind::Release {
+            continue;
+        }
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL) && !k.modifiers.contains(KeyModifiers::ALT);
+        match k.code {
+            KeyCode::Esc => break,
+            KeyCode::Char('c' | 'd') if ctrl => break,
+            KeyCode::Enter => {
+                write!(out, "\r\n")?;
+                return Ok(Some(text.trim().to_string()).filter(|t| !t.is_empty()));
+            }
+            KeyCode::Backspace => {
+                text.pop();
+            }
+            KeyCode::Char(c) if !ctrl => text.push(c),
+            _ => {}
+        }
+    }
+    write!(out, "\r\x1b[K")?;
+    Ok(None)
+}
+
+pub fn hint(text: &str) {
+    println!("{DIM}{text}{OFF}");
+}
+
+pub fn say(text: &str) {
+    println!("{BRAND} {text}");
+}
+
+// The brand A changes color while `a` waits. All frames have the same width.
+const COLORS: [u8; 16] = [51, 45, 39, 33, 63, 99, 135, 171, 207, 171, 135, 99, 63, 33, 39, 45];
+
+static STATUS: Mutex<Option<String>> = Mutex::new(None);
+
+pub fn status(text: &str) {
+    static START: Once = Once::new();
+    // The hotkey screen reads a pipe, so it must ask for the animation.
+    if !std::io::stderr().is_terminal() && std::env::var_os("A_ANIMATE").is_none() {
+        return;
+    }
+    *STATUS.lock().unwrap() = Some(text.to_string());
+    START.call_once(|| {
+        std::thread::spawn(|| {
+            for n in (0..COLORS.len()).cycle() {
+                // Holding the lock prevents a late frame after end_status().
+                if let Some(text) = &*STATUS.lock().unwrap() {
+                    eprint!("\r\x1b[K\x1b[1;30;48;5;{}m A {OFF} {DIM}{text}{OFF}", COLORS[n]);
+                    let _ = std::io::stderr().flush();
+                }
+                std::thread::sleep(Duration::from_millis(90));
+            }
+        });
+    });
+}
+
+pub fn end_status() {
+    if STATUS.lock().unwrap().take().is_some() {
+        eprint!("\r\x1b[K");
+        let _ = std::io::stderr().flush();
+    }
+}
+
+fn visible(s: &str) -> usize {
+    clip_at(s, usize::MAX).1
+}
+
+fn clip(s: &str, width: usize) -> String {
+    clip_at(s, width).0
+}
+
+// Counts only what shows on the screen, so color codes do not use width.
+fn clip_at(s: &str, width: usize) -> (String, usize) {
+    let (mut out, mut n, mut code) = (String::new(), 0, false);
+    for c in s.chars() {
+        if c == '\x1b' {
+            code = true;
+        }
+        if code {
+            out.push(c);
+            code = c != 'm';
+        } else if n < width {
+            out.push(c);
+            n += 1;
+        }
+    }
+    (out, n)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn press(l: &mut List, codes: &[KeyCode]) -> Option<Option<Vec<usize>>> {
+        codes.iter().map(|c| l.key(KeyEvent::new(*c, KeyModifiers::NONE))).last().flatten()
+    }
+
+    fn rows() -> Vec<Row> {
+        ["alpha", "beta", "gamma"].iter().map(|t| row("H", *t, "note")).collect()
+    }
+
+    #[test]
+    fn filter_then_enter_gives_the_original_index() {
+        let rows = rows();
+        let mut l = List { title: "t", rows: &rows, marks: None, filter: String::new(), at: 0 };
+        let r = press(&mut l, &[KeyCode::Char('g'), KeyCode::Char('a'), KeyCode::Char('m'), KeyCode::Enter]);
+        assert_eq!(r, Some(Some(vec![2])));
+    }
+
+    #[test]
+    fn enter_with_nothing_checked_takes_the_current_row() {
+        let rows = rows();
+        let mut l = List { title: "t", rows: &rows, marks: Some(vec![false; 3]), filter: String::new(), at: 0 };
+        assert_eq!(press(&mut l, &[KeyCode::Down, KeyCode::Enter]), Some(Some(vec![1])));
+        let r = press(&mut l, &[KeyCode::Char(' '), KeyCode::Down, KeyCode::Char(' '), KeyCode::Enter]);
+        assert_eq!(r, Some(Some(vec![1, 2])));
+    }
+
+    #[test]
+    fn a_frame_never_wraps_or_leaves_the_screen() {
+        let rows: Vec<Row> = (0..50).map(|i| row("H", format!("model {i}"), "x".repeat(200))).collect();
+        for at in [0, 25, 49] {
+            let l = List { title: "t", rows: &rows, marks: None, filter: String::new(), at };
+            let f = l.frame(60, 20);
+            assert!(f.len() < 20);
+            assert!(f.iter().all(|s| visible(s) < 60));
+            assert!(f.iter().any(|s| s.contains(&format!("> model {at}{OFF}"))), "{at}");
+        }
+    }
+}
