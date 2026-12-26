@@ -1,4 +1,5 @@
 use crate::config::Profile;
+use crate::fetch;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -39,7 +40,8 @@ const SERVERS: &[(&str, &str)] = &[
     ("Ollama", "http://127.0.0.1:11434/v1"),
     ("LM Studio", "http://127.0.0.1:1234/v1"),
     ("FastFlowLM", "http://127.0.0.1:52625/v1"),
-    ("llama.cpp", "http://127.0.0.1:8080/v1"),
+    ("Lemonade", "http://127.0.0.1:13305/v1"),
+    ("llama.cpp or gufo", "http://127.0.0.1:8080/v1"),
     ("vLLM", "http://127.0.0.1:8000/v1"),
     ("Jan", "http://127.0.0.1:1337/v1"),
     ("Docker", "http://127.0.0.1:12434/engines/v1"),
@@ -143,12 +145,14 @@ pub fn everything(p: &Places) -> Results {
     let mut r = Results::default();
     std::thread::scope(|s| {
         let probes: Vec<_> = SERVERS.iter().map(|(n, u)| s.spawn(move || running(n, u))).collect();
-        let flm = s.spawn(|| if (p.has)("flm") { flm_models(&flm_list()) } else { vec![] });
+        let flm = s.spawn(|| if (p.has)("flm") { flm_models(&flm_list("installed"), true) } else { vec![] });
+        let gufo = s.spawn(|| fetch::installed(&fetch::GUFO).map(|g| gufo_models(&gufo_list(&g))).unwrap_or_default());
         for h in probes {
             r.found.extend(h.join().unwrap_or_default());
         }
         let up = |r: &Results, n: &str| r.found.iter().any(|f| f.group == Group::Running && f.note == n);
         keep_installed_flm(&mut r.found, flm.join().unwrap_or_default());
+        r.found.extend(gufo.join().unwrap_or_default());
         if !up(&r, "LM Studio") {
             lm_studio(p, &mut r);
         }
@@ -196,7 +200,7 @@ fn start_command(source: &str, model: &str) -> Vec<String> {
 
 pub fn is_chat(name: &str) -> bool {
     let n = name.to_lowercase();
-    let other = ["embed", "bge-", "gte-", "mmproj", "whisper", "clip", "rerank", "audio", "tts", "florence", "minilm"];
+    let other = ["embed", "bge-", "gte-", "mmproj", "whisper", "clip", "rerank", "audio", "tts", "florence", "minilm", "-asr", "image", "minimax-h3", "yue2"];
     !other.iter().any(|w| n.contains(w))
 }
 
@@ -248,16 +252,16 @@ fn installed(name: String, source: &str, size: u64, url: &str, start: &[&str]) -
     }
 }
 
-fn flm_list() -> Value {
-    let out = std::process::Command::new("flm").args(["list", "--filter", "installed", "--json"]).output();
+pub fn flm_list(filter: &str) -> Value {
+    let out = std::process::Command::new("flm").args(["list", "--filter", filter, "--json"]).output();
     let text = out.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
     let json = text.find('{').map_or("", |i| &text[i..]);
     serde_json::from_str(json).unwrap_or_default()
 }
 
-fn flm_models(v: &Value) -> Vec<Found> {
+pub fn flm_models(v: &Value, installed_ones: bool) -> Vec<Found> {
     let list = v["models"].as_array().cloned().unwrap_or_default();
-    let on_disk = list.iter().filter(|m| m["installed"].as_bool() == Some(true));
+    let on_disk = list.iter().filter(|m| m["installed"].as_bool() == Some(installed_ones));
     on_disk
         .filter_map(|m| {
             let name = m["name"].as_str()?;
@@ -268,6 +272,33 @@ fn flm_models(v: &Value) -> Vec<Found> {
                 .then(|| installed(name.into(), "FastFlowLM", size, "http://127.0.0.1:52625/v1", &start))
         })
         .collect()
+}
+
+fn gufo_list(program: &Path) -> Value {
+    let out = std::process::Command::new(program).args(["model", "list", "--json"]).output();
+    out.ok().and_then(|o| serde_json::from_slice(&o.stdout).ok()).unwrap_or_default()
+}
+
+fn gufo_models(v: &Value) -> Vec<Found> {
+    let list = v["models"].as_array().cloned().unwrap_or_default();
+    let ids = list.iter().filter(|m| m["status"] == "installed").filter_map(|m| m["id"].as_str());
+    ids.filter(|i| is_chat(i))
+        .map(|id| {
+            let name = id.rsplit('/').next().unwrap_or(id).trim_end_matches("-loom").to_string();
+            Found { profile: gufo_profile(id), ..installed(name, "gufo", 0, "", &[]) }
+        })
+        .collect()
+}
+
+pub fn gufo_profile(id: &str) -> Profile {
+    let port = port_for(id).to_string();
+    let start = ["gufo", "serve", "--port", &port, "--no-download", "llm", "--model", id, "--served-model-name", id, "-c", "32768"];
+    Profile {
+        url: Some(format!("http://127.0.0.1:{port}/v1")),
+        model: Some(id.into()),
+        start: start.iter().map(|s| s.to_string()).collect(),
+        ..Default::default()
+    }
 }
 
 fn lm_studio(p: &Places, r: &mut Results) {
@@ -346,8 +377,20 @@ pub fn gguf_profile(file: &Path) -> Profile {
     Profile {
         url: Some(format!("http://127.0.0.1:{port}/v1")),
         model: Some(file.file_stem().unwrap_or_default().to_string_lossy().into_owned()),
-        start: start.iter().map(|s| s.to_string()).collect(),
+        start: start.iter().chain(sampling(&path)).map(|s| s.to_string()).collect(),
         ..Default::default()
+    }
+}
+
+// The values that Liquid recommends. With the llama.cpp defaults, these models repeat themselves without end.
+fn sampling(path: &str) -> &'static [&'static str] {
+    let name = path.to_lowercase();
+    if name.contains("lfm3") {
+        &["--temp", "0.1", "--top-k", "50", "--repeat-penalty", "1.1"]
+    } else if name.contains("lfm2.5") {
+        &["--temp", "0.2", "--top-k", "80", "--repeat-penalty", "1.05"]
+    } else {
+        &[]
     }
 }
 
@@ -506,6 +549,19 @@ mod tests {
         assert_eq!(match_id(&ids, "x/other/other.gguf"), None);
     }
 
+    // Traces: ASK-ENGINE
+    #[test]
+    fn gufo_shows_only_installed_chat_models() {
+        let v = serde_json::json!({"models": [
+            {"id": "loom-fun/bartowski-Ornith-1.5-9B-loom", "status": "installed"},
+            {"id": "qwen3-tts", "status": "installed"},
+            {"id": "qwen27-q4", "status": "available"},
+        ]});
+        let f = gufo_models(&v);
+        assert_eq!(f.len(), 1);
+        assert_eq!((f[0].name.as_str(), f[0].profile.start[0].as_str()), ("bartowski-Ornith-1.5-9B", "gufo"));
+    }
+
     #[test]
     fn flm_shows_only_installed_chat_models() {
         let v = serde_json::json!({"models": [
@@ -513,7 +569,7 @@ mod tests {
             {"name": "embed-gemma:300m", "installed": true, "details": {"family": "gemma-embedding"}},
             {"name": "qwen3:8b", "installed": false, "details": {"family": "qwen3"}},
         ]});
-        let f = flm_models(&v);
+        let f = flm_models(&v, true);
         assert_eq!(f.len(), 1);
         assert_eq!((f[0].name.as_str(), f[0].size), ("gemma3:4b", 4_500_000_000));
     }

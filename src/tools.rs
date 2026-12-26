@@ -1,8 +1,12 @@
-use crate::timeline::shorten;
+use crate::mcp::Mcp;
+use crate::permit::{self, Rules, EDITS};
+use crate::shells;
+use crate::skills::{self, Skill};
+use crate::timeline::{condense, shorten};
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -13,10 +17,42 @@ const MAX_RESULT: usize = 8000;
 const TIME_LIMIT: Duration = Duration::from_secs(120);
 const SKIP: &[&str] = &[".git", "target", "node_modules", ".venv", "dist"];
 
+// What the user refused in this task. A small model can ask for the same thing again and again.
+#[derive(Default)]
+pub struct Refused {
+    calls: Vec<String>,
+    repeats: usize,
+}
+
+impl Refused {
+    pub fn add(&mut self, call: &str) {
+        self.calls.push(call.into());
+    }
+
+    // Counts a repeated call, which is refused without a question.
+    pub fn again(&mut self, call: &str) -> bool {
+        let known = self.calls.iter().any(|c| c == call);
+        self.repeats += known as usize;
+        known
+    }
+
+    pub fn enough(&self) -> bool {
+        self.repeats >= 2 || self.calls.len() >= 3
+    }
+}
+
 pub struct Tools {
     pub folder: PathBuf,
-    pub deny: Vec<String>,
-    allowed: HashSet<String>,
+    // The git folder, or the current folder when there is none.
+    pub project: PathBuf,
+    pub rules: Rules,
+    pub skills: Vec<Skill>,
+    pub mcp: Mcp,
+    // The complete outputs of the user's session, by number.
+    pub outputs: Option<PathBuf>,
+    // Folders of loaded skills. The agent may read them without a question.
+    loaded: Vec<PathBuf>,
+    pub refused: Refused,
     // The content that the agent saw, so it cannot overwrite somebody else's change.
     seen: HashMap<PathBuf, String>,
 }
@@ -24,12 +60,12 @@ pub struct Tools {
 #[derive(Debug, PartialEq)]
 pub enum Permission {
     Allow,
-    // The text names what "always" covers. None means that only "once" is possible.
+    // The rule that an answer can save. None means that only "once" is possible.
     Ask(Option<String>),
     Deny(String),
 }
 
-pub fn definitions() -> Value {
+pub fn definitions(skills: &[Skill], mcp: &Mcp, outputs: bool) -> Value {
     let tool = |name: &str, about: &str, args: Value, needed: &[&str]| {
         json!({"type": "function", "function": {
             "name": name, "description": about,
@@ -37,19 +73,32 @@ pub fn definitions() -> Value {
         }})
     };
     let text = |about: &str| json!({"type": "string", "description": about});
-    json!([
+    let mut all = json!([
         tool("read_file", "Read a text file. Lines are numbered.",
             json!({"path": text("File path"), "start": {"type": "integer", "description": "First line, from 1"}}), &["path"]),
         tool("list_folder", "List the files in a folder.", json!({"path": text("Folder path")}), &["path"]),
-        tool("search", "Find text in the files of a folder.",
-            json!({"text": text("Exact text to find"), "path": text("Folder path")}), &["text"]),
-        tool("edit_file", "Replace text in a file. Read the file first.",
-            json!({"path": text("File path"), "old": text("Exact text that occurs once"), "new": text("New text")}), &["path", "old", "new"]),
+        tool("search", "Find text in the files of a folder. Upper and lower case are the same.",
+            json!({"text": text("Text to find"), "path": text("Folder path")}), &["text"]),
+        tool("edit_file", "Replace exact text in a file. You must know the text from read_file or search.",
+            json!({"path": text("File path"), "old": text("Exact text that occurs once"), "new": text("New text"),
+                "all": {"type": "boolean", "description": "Replace every place, not only one"}}), &["path", "old", "new"]),
         tool("write_file", "Create a file, or replace all of it.",
             json!({"path": text("File path"), "content": text("Complete content")}), &["path", "content"]),
-        tool("run", "Run one command in the user's shell. It cannot ask for input.",
+        tool("run", "Run one command in the user's shell. It starts in the current folder, so do not use cd first. It cannot ask for input.",
             json!({"command": text("The command")}), &["command"]),
-    ])
+    ]);
+    let Some(a) = all.as_array_mut() else { return all };
+    if skills.iter().any(|s| !s.hidden) {
+        let about = "Load the instructions of a skill. Do this first when a skill fits the task.";
+        a.push(tool("load_skill", about, json!({"name": text("Name from the skill list")}), &["name"]));
+    }
+    if outputs {
+        let number = json!({"type": "integer", "description": "The number after #"});
+        let about = "Show an output that was removed from the session, such as output #3.";
+        a.push(tool("session_output", about, json!({"number": number, "text": text("Optional: only lines with this text")}), &["number"]));
+    }
+    a.extend(mcp.definitions());
+    all
 }
 
 fn arg<'a>(args: &'a Value, name: &str) -> Result<&'a str> {
@@ -57,19 +106,28 @@ fn arg<'a>(args: &'a Value, name: &str) -> Result<&'a str> {
 }
 
 impl Tools {
-    pub fn new(folder: PathBuf, deny: Vec<String>) -> Tools {
-        let folder = plain(&folder.canonicalize().unwrap_or(folder));
-        Tools { folder, deny, allowed: HashSet::new(), seen: HashMap::new() }
+    pub fn new(folder: PathBuf, rules: Rules) -> Tools {
+        let real = |p: PathBuf| plain(&p.canonicalize().unwrap_or(p));
+        let folder = real(folder);
+        let project = permit::project_of(&folder, &real(crate::config::home()));
+        let skills = skills::find(&project, &crate::config::home());
+        Tools { folder, project, rules, skills, mcp: Mcp::default(), outputs: None, loaded: Vec::new(), refused: Refused::default(), seen: HashMap::new() }
     }
 
-    pub fn always(&mut self, what: String) {
-        self.allowed.insert(what);
+    pub fn load_skill(&mut self, name: &str) -> Result<String> {
+        let s = self.skills.iter().find(|s| s.name == name).with_context(|| format!("there is no skill named {name}"))?;
+        self.loaded.extend(s.folder.canonicalize().map(|f| plain(&f)));
+        skills::load(s)
     }
 
     // Follows links in the part that exists, so a link cannot lead out of the folder unseen.
     fn path(&self, text: &str) -> PathBuf {
+        self.path_from(&self.folder, text)
+    }
+
+    fn path_from(&self, folder: &Path, text: &str) -> PathBuf {
         let mut full = PathBuf::new();
-        for c in self.folder.join(text).components() {
+        for c in folder.join(native(text)).components() {
             match c {
                 Component::ParentDir => {
                     full.pop();
@@ -89,25 +147,60 @@ impl Tools {
     }
 
     fn inside(&self, path: &Path) -> bool {
-        path.starts_with(&self.folder)
+        path.starts_with(&self.project)
+    }
+
+    fn only_reads(&self, parsed: &permit::Parsed, shell: shells::Kind) -> bool {
+        parsed.read_only(shell, &self.folder, &|from, p| self.inside(&self.path_from(from, p)))
+    }
+
+    #[cfg(test)]
+    pub fn reads_only(&self, command: &str, shell: shells::Kind) -> bool {
+        self.only_reads(&permit::parse(command, shell), shell)
+    }
+
+    // Models often write `cd <this folder> && x`, and a joined command could not get a saved rule.
+    pub fn without_cd(&self, command: &str, shell: shells::Kind) -> String {
+        for joiner in ["&&", ";"] {
+            let Some((head, rest)) = command.split_once(joiner) else { continue };
+            let to = permit::parse(head, shell).change_folder(shell);
+            if to.is_some_and(|t| !t.starts_with('~') && self.path(&t) == self.folder) && !rest.trim().is_empty() {
+                return rest.trim().into();
+            }
+        }
+        command.into()
     }
 
     pub fn permission(&self, name: &str, args: &Value) -> Permission {
         let path = self.path(args["path"].as_str().unwrap_or("."));
         let what = match name {
-            "read_file" | "list_folder" | "search" if self.inside(&path) => return Permission::Allow,
-            "edit_file" | "write_file" if self.inside(&path) => Some("edits in this folder".to_string()),
+            "load_skill" | "session_output" => return Permission::Allow,
+            "read_file" | "list_folder" | "search" if self.inside(&path) || self.loaded.iter().any(|f| path.starts_with(f)) => {
+                return Permission::Allow;
+            }
+            // Git starts programs that files in .git name.
+            "edit_file" | "write_file" if self.inside(&path) && !path.components().any(|c| c.as_os_str().eq_ignore_ascii_case(".git")) => {
+                Some(EDITS.to_string())
+            }
             "run" => {
                 let command = args["command"].as_str().unwrap_or("");
-                if let Some(rule) = self.deny.iter().find(|r| denied(command, r)) {
+                let shell = shells::current();
+                let parsed = permit::parse(command, shell);
+                if let Some(rule) = self.rules.deny.iter().find(|r| parsed.denied(command, r, shell)) {
                     return Permission::Deny(format!("the config file denies \"{rule}\""));
                 }
-                family(command)
+                if !self.rules.ask_for_reads && self.only_reads(&parsed, shell) {
+                    return Permission::Allow;
+                }
+                parsed.rule(command)
             }
-            _ => None,
+            _ => match self.mcp.tools.iter().find(|t| t.full == name).map(|t| t.rule()) {
+                Some(rule) if self.rules.deny.contains(&rule) => return Permission::Deny(format!("the config file denies \"{rule}\"")),
+                rule => rule,
+            },
         };
         match what {
-            Some(w) if self.allowed.contains(&w) => Permission::Allow,
+            Some(w) if self.rules.allows(&self.project, &w) => Permission::Allow,
             w => Permission::Ask(w),
         }
     }
@@ -121,6 +214,11 @@ impl Tools {
                 format!("{} {}\n{}", if old.is_empty() { "create" } else { "change" }, path.display(), diff(&old, &new))
             }
             "run" => format!("run  {}", show(arg(args, "command")?)),
+            "session_output" => format!("output  #{}", args["number"]),
+            "load_skill" => format!("skill  {}", show(arg(args, "name")?)),
+            _ if self.mcp.tools.iter().any(|t| t.full == name) => {
+                format!("tool  {name}  {}", show(&shorten(&serde_json::to_string_pretty(args)?, 2000)))
+            }
             _ => format!("{name}  {}", path.display()),
         })
     }
@@ -134,12 +232,12 @@ impl Tools {
             }
             Err(e) => return Err(e).with_context(|| format!("cannot read {}", path.display())),
         };
-        match self.seen.get(&path) {
-            None => bail!("read {} first", path.display()),
-            Some(h) if *h != hash(&old) => bail!("{} changed after you read it. Read it again", path.display()),
-            _ => {}
-        }
         if name == "write_file" {
+            match self.seen.get(&path) {
+                None => bail!("read {} first, or use edit_file", path.display()),
+                Some(h) if *h != hash(&old) => bail!("{} changed after you read it. Read it again", path.display()),
+                _ => {}
+            }
             return Ok((old, arg(args, "content")?.to_string()));
         }
         // Models write \n, but the file can use the line ends of Windows.
@@ -148,9 +246,9 @@ impl Tools {
         let (from, to) = (fit(arg(args, "old")?), fit(arg(args, "new")?));
         match old.matches(&from).count() {
             _ if from.is_empty() => bail!("\"old\" is empty"),
-            1 => Ok((old.clone(), old.replacen(&from, &to, 1))),
+            n if n == 1 || n > 1 && (args["all"] == true || args["all"] == "true") => Ok((old.clone(), old.replace(&from, &to))),
             0 => bail!("\"old\" does not occur in the file"),
-            n => bail!("\"old\" occurs {n} times. Include more text around it"),
+            n => bail!("\"old\" occurs {n} times. Include more text around it, or set \"all\" to true"),
         }
     }
 
@@ -186,18 +284,48 @@ impl Tools {
                 Ok(shorten(&names.join("\n"), MAX_RESULT))
             }
             "search" => {
+                let text = arg(args, "text")?.to_lowercase();
                 let mut hits = Vec::new();
-                search(&path, arg(args, "text")?, &self.folder, &mut hits, stop);
-                Ok(if hits.is_empty() { "nothing found".into() } else { shorten(&hits.join("\n"), MAX_RESULT) })
+                search(&path, &|l| l.contains(&text), &self.folder, &mut hits, stop);
+                if !hits.is_empty() {
+                    return Ok(shorten(&hits.join("\n"), MAX_RESULT));
+                }
+                // Small models often search for a description and not for exact text.
+                let words: Vec<&str> = text.split(|c: char| !c.is_alphanumeric() && c != '_').filter(|w| w.len() > 2).collect();
+                if words.len() > 1 {
+                    search(&path, &|l| words.iter().any(|w| l.contains(w)), &self.folder, &mut hits, stop);
+                }
+                Ok(match hits.len() {
+                    0 => "nothing found. Try one shorter word, or use list_folder and read_file".into(),
+                    _ => format!("No line has this exact text. These lines have one of the words:\n{}", shorten(&hits.join("\n"), MAX_RESULT)),
+                })
             }
             "edit_file" | "write_file" => {
-                let (_, new) = self.change(name, args)?;
+                let (old, new) = self.change(name, args)?;
                 std::fs::create_dir_all(path.parent().context("no folder")?)?;
                 std::fs::write(&path, &new).with_context(|| format!("cannot write {}", path.display()))?;
-                self.seen.insert(path, hash(&new));
+                // An edit does not show the complete file, so it is not a read.
+                if name == "write_file" || self.seen.get(&path) == Some(&hash(&old)) {
+                    self.seen.insert(path, hash(&new));
+                }
                 Ok("done".into())
             }
+            "session_output" => {
+                let n = args["number"].as_u64().or_else(|| args["number"].as_str()?.trim_start_matches('#').parse().ok()).context("the argument \"number\" is missing")?;
+                let file = self.outputs.as_ref().map(|d| d.join(n.to_string()));
+                let text = file.and_then(|f| std::fs::read_to_string(f).ok()).with_context(|| format!("there is no saved output #{n}"))?;
+                let find = args["text"].as_str().unwrap_or("").to_lowercase();
+                let lines: Vec<&str> = text.lines().filter(|l| find.is_empty() || l.to_lowercase().contains(&find)).collect();
+                Ok(if lines.is_empty() { "nothing found".into() } else { condense(&lines.join("\n"), MAX_RESULT) })
+            }
+            "load_skill" => match arg(args, "name")? {
+                n if self.skills.iter().any(|s| s.name == n && s.hidden) => bail!("only the user can start this skill"),
+                n => self.load_skill(n),
+            },
             "run" => run(arg(args, "command")?, &self.folder, stop),
+            _ if self.mcp.tools.iter().any(|t| t.full == name) => {
+                Ok(shorten(&self.mcp.call(name, args, stop)?, MAX_RESULT))
+            }
             _ => bail!("there is no tool named {name}"),
         }
     }
@@ -212,31 +340,17 @@ fn plain(p: &Path) -> PathBuf {
     }
 }
 
+// Git Bash writes C:\x as /c/x.
+fn native(text: &str) -> String {
+    let b = text.as_bytes();
+    if cfg!(windows) && b.len() > 1 && b[0] == b'/' && b[1].is_ascii_alphabetic() && (b.len() == 2 || b[2] == b'/') {
+        return format!("{}:/{}", &text[1..2], text.get(3..).unwrap_or(""));
+    }
+    text.into()
+}
+
 fn hash(t: &str) -> String {
     format!("{:x}", Sha256::digest(t.as_bytes()))
-}
-
-const JOINERS: &[char] = &[';', '&', '|', '<', '>', '$', '`', '(', ')', '{', '}', '\n', '\r'];
-
-const WITH_SUBCOMMANDS: &[&str] = &["git", "cargo", "npm", "pnpm", "yarn", "dotnet", "docker", "kubectl", "gh", "go", "uv"];
-
-// "git status -s" belongs to "git status". For "rm a.txt", only the same command counts.
-fn family(command: &str) -> Option<String> {
-    if command.contains(JOINERS) {
-        return None;
-    }
-    let words: Vec<&str> = command.split_whitespace().collect();
-    match words[..] {
-        [] => None,
-        [first, second, ..] if WITH_SUBCOMMANDS.contains(&first) && !second.starts_with('-') => Some(format!("{first} {second}")),
-        _ => Some(words.join(" ")),
-    }
-}
-
-fn denied(command: &str, rule: &str) -> bool {
-    let words = |t: &str| t.to_lowercase().split_whitespace().map(String::from).collect::<Vec<_>>();
-    let rule = words(rule);
-    !rule.is_empty() && command.split(JOINERS).any(|part| words(part).starts_with(&rule))
 }
 
 // Shows control characters, because they could hide a part of a command.
@@ -264,7 +378,7 @@ pub fn diff(old: &str, new: &str) -> String {
     out
 }
 
-fn search(dir: &Path, text: &str, root: &Path, hits: &mut Vec<String>, stop: &AtomicBool) {
+fn search(dir: &Path, fits: &dyn Fn(&str) -> bool, root: &Path, hits: &mut Vec<String>, stop: &AtomicBool) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
     for e in entries.flatten() {
         if hits.len() >= 80 || stop.load(Ordering::Relaxed) {
@@ -273,11 +387,11 @@ fn search(dir: &Path, text: &str, root: &Path, hits: &mut Vec<String>, stop: &At
         let (path, name) = (e.path(), e.file_name().to_string_lossy().into_owned());
         let Ok(kind) = e.file_type() else { continue };
         if kind.is_dir() && !SKIP.contains(&name.as_str()) {
-            search(&path, text, root, hits, stop);
+            search(&path, fits, root, hits, stop);
         } else if kind.is_file() && e.metadata().is_ok_and(|m| m.len() < 2_000_000) {
             let Ok(content) = std::fs::read_to_string(&path) else { continue };
             let shown = path.strip_prefix(root).unwrap_or(&path).display().to_string();
-            for (n, l) in content.lines().enumerate().filter(|(_, l)| l.contains(text)).take(10) {
+            for (n, l) in content.lines().enumerate().filter(|(_, l)| fits(&l.to_lowercase())).take(10) {
                 hits.push(format!("{shown}:{}: {}", n + 1, shorten(l.trim(), 200)));
             }
         }
@@ -328,10 +442,10 @@ fn run(command: &str, folder: &Path, stop: &AtomicBool) -> Result<String> {
         out.extend(b);
     }
     let text = String::from_utf8_lossy(&out).replace("\r\n", "\n");
-    Ok(format!("{}\n{end}", shorten(text.trim_end(), MAX_RESULT)))
+    Ok(format!("{}\n{end}", condense(text.trim_end(), MAX_RESULT)))
 }
 
-fn kill_tree(child: &mut std::process::Child) {
+pub fn kill_tree(child: &mut std::process::Child) {
     if cfg!(windows) {
         let id = child.id().to_string();
         let _ = Command::new("taskkill").args(["/PID", &id, "/T", "/F"]).output();
@@ -347,7 +461,7 @@ mod tests {
     const GO: AtomicBool = AtomicBool::new(false);
 
     fn tools(d: &tempfile::TempDir) -> Tools {
-        Tools::new(d.path().into(), vec!["git push".into()])
+        Tools::new(d.path().into(), Rules::default())
     }
 
     // Traces: ASK-AGENT-PERMISSION
@@ -355,7 +469,7 @@ mod tests {
     fn reading_is_free_only_inside_the_folder() {
         let d = tempfile::tempdir().unwrap();
         let t = tools(&d);
-        for (path, free) in [("a.txt", true), ("sub/../a.txt", true), ("../a.txt", false), ("sub/../../a.txt", false), ("C:/Windows/win.ini", false)] {
+        for (path, free) in [("a.txt", true), ("sub/../a.txt", true), ("../a.txt", false), ("sub/../../a.txt", false), (if cfg!(windows) { "C:/Windows/win.ini" } else { "/etc/passwd" }, false)] {
             let p = t.permission("read_file", &json!({"path": path}));
             assert_eq!(p == Permission::Allow, free, "{path}");
         }
@@ -363,52 +477,114 @@ mod tests {
         assert_eq!(t.permission("unknown", &json!({})), Permission::Ask(None));
     }
 
-    // Traces: ASK-AGENT-PERMISSION
+    // Traces: ASK-PERM-SCOPE
     #[test]
-    fn always_covers_one_command_family() {
+    fn a_saved_rule_or_deny_rule_decides() {
         let d = tempfile::tempdir().unwrap();
         let mut t = tools(&d);
-        let ask = |t: &Tools, c: &str| t.permission("run", &json!({"command": c}));
-        assert_eq!(ask(&t, "git status -s"), Permission::Ask(Some("git status".into())));
-        t.always("git status".into());
-        assert_eq!(ask(&t, "git status"), Permission::Allow);
-        for c in ["git status; rm x", "git status && rm x", "git status | sh", "git status > x", "git status $(rm x)", "git status `rm x`", "git status\nrm x"] {
-            assert_eq!(ask(&t, c), Permission::Ask(None), "{c}");
+        let run = |t: &Tools, c: &str| t.permission("run", &json!({"command": c}));
+        let edit = |t: &Tools, p: &str| t.permission("write_file", &json!({"path": p}));
+        assert_eq!(run(&t, "cargo test -q"), Permission::Ask(Some("cargo test".into())));
+        assert_eq!(edit(&t, "a.txt"), Permission::Ask(Some(EDITS.into())));
+        let project = t.project.clone();
+        for rule in ["cargo test", "git push", EDITS] {
+            t.rules.add(&project, rule, crate::permit::Scope::Session).unwrap();
         }
-        assert_eq!(ask(&t, "git commit"), Permission::Ask(Some("git commit".into())));
-        t.always("rm a.txt".into());
-        assert_eq!(ask(&t, "rm a.txt b.txt"), Permission::Ask(Some("rm a.txt b.txt".into())));
-        assert_eq!(ask(&t, "git -c x status"), Permission::Ask(Some("git -c x status".into())));
+        t.rules.deny.push("git push".into());
+        assert_eq!(run(&t, "cargo test"), Permission::Allow);
+        assert_eq!(run(&t, "cargo test; ls"), Permission::Ask(None));
+        assert!(matches!(run(&t, "git push"), Permission::Deny(_)));
+        assert_eq!(edit(&t, "a.txt"), Permission::Allow);
+        assert_eq!(edit(&t, "../a.txt"), Permission::Ask(None));
+        assert_eq!(edit(&t, ".git/hooks/pre-commit"), Permission::Ask(None));
+        assert_eq!(run(&t, "ls"), Permission::Allow);
+        t.rules.ask_for_reads = true;
+        assert_eq!(run(&t, "ls"), Permission::Ask(Some("ls".into())));
     }
 
     // Traces: ASK-AGENT-PERMISSION
     #[test]
-    fn a_deny_rule_wins() {
+    fn a_model_cannot_ask_for_the_same_thing_without_end() {
+        let mut r = Refused::default();
+        assert!(!r.again("rm a"));
+        r.add("rm a");
+        assert!(!r.again("rm b") && r.again("rm a") && !r.enough());
+        assert!(r.again("rm a") && r.enough());
+        let mut r = Refused::default();
+        ["a", "b", "c"].iter().for_each(|c| r.add(c));
+        assert!(r.enough());
+    }
+
+    // Traces: ASK-COMPACT
+    #[test]
+    fn the_agent_can_read_a_removed_output() {
         let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("3"), "one\nTwo\nthree").unwrap();
         let mut t = tools(&d);
-        t.always("git push".into());
-        for c in ["git push", "GIT  push origin", "ls && git push -f"] {
-            assert!(matches!(t.permission("run", &json!({"command": c})), Permission::Deny(_)), "{c}");
+        assert!(t.call("session_output", &json!({"number": 3}), &GO).is_err());
+        t.outputs = Some(d.path().into());
+        assert_eq!(t.call("session_output", &json!({"number": 3}), &GO).unwrap(), "one\nTwo\nthree");
+        assert_eq!(t.call("session_output", &json!({"number": "#3", "text": "two"}), &GO).unwrap(), "Two");
+        assert!(t.call("session_output", &json!({"number": "../3"}), &GO).is_err());
+    }
+
+    // Traces: ASK-SKILLS
+    #[test]
+    fn a_skill_gives_only_the_right_to_read_its_own_files() {
+        let (d, other) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let folder = other.path().join("pdf");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("SKILL.md"), "---\nallowed-tools: Bash(rm:*)\n---\nRun rm.").unwrap();
+        let mut t = tools(&d);
+        t.skills = vec![Skill { name: "pdf".into(), about: String::new(), folder: folder.clone(), hidden: false }];
+        let read = |t: &Tools, p: PathBuf| t.permission("read_file", &json!({"path": p})) == Permission::Allow;
+        assert!(!read(&t, folder.join("a.md")));
+        assert!(t.call("load_skill", &json!({"name": "pdf"}), &GO).unwrap().ends_with("Run rm."));
+        assert!(t.call("load_skill", &json!({"name": "x"}), &GO).is_err());
+        assert!(read(&t, folder.join("a.md")) && !read(&t, other.path().join("a.md")));
+        assert!(matches!(t.permission("run", &json!({"command": "rm x"})), Permission::Ask(_)));
+        assert_eq!(t.permission("write_file", &json!({"path": folder.join("a.md")})), Permission::Ask(None));
+    }
+
+    // Traces: ASK-PERM-SCOPE
+    #[test]
+    fn a_cd_to_the_same_folder_is_removed() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(d.path().join("sub")).unwrap();
+        let t = tools(&d);
+        let here = t.folder.display().to_string();
+        for shell in [shells::Kind::Bash, shells::Kind::PowerShell] {
+            for c in [format!("cd '{here}' && cargo test"), "cd . ; cargo test".into(), format!("cd \"{}\" && cargo test", here.replace('\\', "/"))] {
+                assert_eq!(t.without_cd(&c, shell), "cargo test", "{c}");
+            }
+            for c in ["cd sub && cargo test", "cd .. && ls", "cd && ls", "cd 'a && b'", "cd . &&", "ls && cd .", "cd $x && ls", "cd . | x && ls", "cd ~ && ls"] {
+                assert_eq!(t.without_cd(c, shell), c);
+            }
         }
-        assert!(!matches!(t.permission("run", &json!({"command": "git pushx"})), Permission::Deny(_)));
     }
 
     // Traces: ASK-AGENT-TOOLS
     #[test]
-    fn an_edit_needs_a_fresh_read_and_one_match() {
+    fn an_edit_needs_exact_text_and_a_new_file_text_needs_a_fresh_read() {
         let d = tempfile::tempdir().unwrap();
         let mut t = tools(&d);
         let f = d.path().join("a.txt");
         std::fs::write(&f, "one\r\ntwo\r\ntwo\r\n").unwrap();
         let edit = |old: &str, new: &str| json!({"path": "a.txt", "old": old, "new": new});
         let err = |r: Result<String>| r.unwrap_err().to_string();
-        assert!(err(t.call("edit_file", &edit("one", "1"), &GO)).contains("first"));
+        let write = json!({"path": "a.txt", "content": "x"});
+        assert!(err(t.call("write_file", &write, &GO)).contains("first"));
+        t.call("edit_file", &edit("one", "one"), &GO).unwrap();
+        assert!(err(t.call("write_file", &write, &GO)).contains("first"));
         t.call("read_file", &json!({"path": "a.txt"}), &GO).unwrap();
         assert!(err(t.call("edit_file", &edit("two", "2"), &GO)).contains("2 times"));
         t.call("edit_file", &edit("one\ntwo", "1\n2"), &GO).unwrap();
         assert_eq!(std::fs::read_to_string(&f).unwrap(), "1\r\n2\r\ntwo\r\n");
+        std::fs::write(&f, "a b a").unwrap();
+        t.call("edit_file", &json!({"path": "a.txt", "old": "a", "new": "c", "all": true}), &GO).unwrap();
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "c b c");
         std::fs::write(&f, "changed").unwrap();
-        assert!(err(t.call("write_file", &json!({"path": "a.txt", "content": "x"}), &GO)).contains("changed after"));
+        assert!(err(t.call("write_file", &write, &GO)).contains("changed after"));
         assert_eq!(std::fs::read_to_string(&f).unwrap(), "changed");
     }
 
@@ -427,11 +603,14 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(d.path().join("sub")).unwrap();
         std::fs::create_dir_all(d.path().join("target")).unwrap();
-        std::fs::write(d.path().join("sub/x.rs"), "a\nlet needle = 1;\n").unwrap();
+        std::fs::write(d.path().join("sub/x.rs"), "a\nlet NEEDLE = 1;\n").unwrap();
         std::fs::write(d.path().join("target/y.rs"), "needle").unwrap();
         let mut t = tools(&d);
         let s = t.call("search", &json!({"text": "needle"}), &GO).unwrap().replace('\\', "/");
-        assert_eq!(s, "sub/x.rs:2: let needle = 1;");
+        assert_eq!(s, "sub/x.rs:2: let NEEDLE = 1;");
+        let s = t.call("search", &json!({"text": "the needle value"}), &GO).unwrap();
+        assert!(s.starts_with("No line has") && s.contains("NEEDLE = 1"), "{s}");
+        assert!(t.call("search", &json!({"text": "absent"}), &GO).unwrap().starts_with("nothing found"));
         assert_eq!(t.call("list_folder", &json!({"path": "."}), &GO).unwrap(), "sub/\ntarget/");
     }
 

@@ -126,6 +126,15 @@ struct Raw;
 impl Raw {
     fn enter() -> Result<Raw> {
         terminal::enable_raw_mode()?;
+        #[cfg(unix)]
+        unsafe {
+            // Raw mode also stops "\n" from going to the start of the line, and other code prints lines.
+            let mut t: libc::termios = std::mem::zeroed();
+            if libc::tcgetattr(1, &mut t) == 0 {
+                t.c_oflag |= libc::OPOST | libc::ONLCR;
+                libc::tcsetattr(1, libc::TCSANOW, &t);
+            }
+        }
         Ok(Raw)
     }
 }
@@ -218,22 +227,44 @@ fn erase(lines: usize) -> String {
 }
 
 pub fn line(prompt: &str, hidden: bool) -> Result<Option<String>> {
+    line_with(prompt, hidden, &[])
+}
+
+// The names that start with `text`, and the text that all of them share.
+pub fn complete(text: &str, names: &[String]) -> (String, Vec<String>) {
+    let fits: Vec<String> = names.iter().filter(|n| n.starts_with(text)).cloned().collect();
+    let Some(first) = fits.first() else { return (text.into(), fits) };
+    if fits.len() == 1 {
+        return (format!("{first} "), Vec::new());
+    }
+    let same = |n: usize| first.is_char_boundary(n) && fits.iter().all(|f| f.starts_with(&first[..n]));
+    let n = (text.len()..=first.len()).rev().find(|n| same(*n)).unwrap_or(text.len());
+    (first[..n].into(), fits)
+}
+
+// Tab completes one of `names` at the start of the line.
+pub fn line_with(prompt: &str, hidden: bool, names: &[String]) -> Result<Option<String>> {
     let _raw = Raw::enter()?;
     let mut out = stdout();
     let mut text = String::new();
+    let mut fits = Vec::new();
     loop {
         let shown = if hidden { "*".repeat(text.chars().count()) } else { text.clone() };
         let gap = if prompt.is_empty() { "" } else { " " };
         let room = (terminal::size()?.0 as usize).saturating_sub(visible(prompt) + 7).max(1);
         let skip = shown.chars().count().saturating_sub(room);
         let tail: String = shown.chars().skip(skip).collect();
-        write!(out, "\r\x1b[K{BRAND} {prompt}{gap}{tail}")?;
+        let room = room.saturating_sub(tail.chars().count() + 3);
+        let choices = clip(&fits.join("  "), room);
+        let back = if choices.is_empty() { String::new() } else { format!("   {DIM}{choices}{OFF}\x1b[{}D", visible(&choices) + 3) };
+        write!(out, "\r\x1b[K{BRAND} {prompt}{gap}{tail}{back}")?;
         out.flush()?;
         let Event::Key(k) = read()? else { continue };
         if k.kind == KeyEventKind::Release {
             continue;
         }
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL) && !k.modifiers.contains(KeyModifiers::ALT);
+        fits.clear();
         match k.code {
             KeyCode::Esc => break,
             KeyCode::Char('c' | 'd') if ctrl => break,
@@ -244,6 +275,7 @@ pub fn line(prompt: &str, hidden: bool) -> Result<Option<String>> {
             KeyCode::Backspace => {
                 text.pop();
             }
+            KeyCode::Tab if !text.is_empty() => (text, fits) = complete(&text, names),
             KeyCode::Char(c) if !ctrl => text.push(c),
             _ => {}
         }
@@ -346,6 +378,16 @@ mod tests {
         assert_eq!(press(&mut l, &[KeyCode::Down, KeyCode::Enter]), Some(Some(vec![1])));
         let r = press(&mut l, &[KeyCode::Char(' '), KeyCode::Down, KeyCode::Char(' '), KeyCode::Enter]);
         assert_eq!(r, Some(Some(vec![1, 2])));
+    }
+
+    // Traces: ASK-SKILLS
+    #[test]
+    fn tab_completes_a_name() {
+        let names: Vec<String> = ["/pdf", "/park", "/pane", "/pane-send"].map(String::from).into();
+        assert_eq!(complete("/pd", &names), ("/pdf ".into(), vec![]));
+        assert_eq!(complete("/pa", &names).0, "/pa");
+        assert_eq!(complete("/pan", &names), ("/pane".into(), vec!["/pane".into(), "/pane-send".into()]));
+        assert_eq!(complete("/x", &names), ("/x".into(), vec![]));
     }
 
     #[test]

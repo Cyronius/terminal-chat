@@ -1,17 +1,24 @@
 use crate::config::{home, Config, Profile};
 use crate::find::{self, Found, Group, Places};
 use crate::ui::{self, row, Row};
-use crate::{ask, fetch};
+use crate::{ask, fetch, mcp};
 use anyhow::{bail, Context, Result};
 use std::path::Path;
 use std::time::Duration;
 
 const DOWNLOADS: &[(&str, &str, f64, &str)] = &[
-    ("LiquidAI/LFM3-1.7B-GGUF", "LFM3-1.7B-Q4_K_M", 1.1, "smallest and fastest. Liquid license"),
-    ("unsloth/Qwen3.5-4B-GGUF", "Qwen3.5-4B-Q4_K_M", 2.7, "small. Apache 2.0 license"),
-    ("LiquidAI/LFM2.5-8B-A1B-GGUF", "LFM2.5-8B-A1B-Q4_K_M", 5.2, "larger but still fast. Liquid license"),
-    ("lmstudio-community/gemma-4-E4B-it-GGUF", "gemma-4-E4B-it-Q4_K_M", 5.3, "Apache 2.0 license"),
-    ("unsloth/Qwen3.5-9B-GGUF", "Qwen3.5-9B-Q4_K_M", 5.7, "slowest here. Apache 2.0 license"),
+    ("ornith-ai/Ornith-1.5-9B-GGUF", "Ornith-1.5-9B-Q4_K_M", 5.8, "the best here, but the slowest here. MIT license"),
+    ("LiquidAI/LFM3-1.7B-GGUF", "LFM3-1.7B-Q4_K_M", 1.1, "good agent, weak answers. Liquid license"),
+    ("unsloth/Qwen3.5-4B-GGUF", "Qwen3.5-4B-Q4_K_M", 2.7, "small, but a weak agent. Apache 2.0 license"),
+    ("LiquidAI/LFM2.5-8B-A1B-GGUF", "LFM2.5-8B-A1B-Q4_K_M", 5.2, "good answers, weak agent. Liquid license"),
+    ("lmstudio-community/gemma-4-E4B-it-GGUF", "gemma-4-E4B-it-Q4_K_M", 5.3, "weak agent. Apache 2.0 license"),
+];
+
+// For gufo, which needs its own package of each model.
+const GUFO_DOWNLOADS: &[(&str, &str, f64, &str)] = &[
+    ("loom-fun/bartowski-Ornith-1.5-9B-loom", "Ornith-1.5-9B", 7.6, "the best here. MIT license"),
+    ("loom-fun/bartowski-LFM3-1.7B-loom", "LFM3-1.7B", 1.1, "good agent, weak answers. Liquid license"),
+    ("loom-fun/unsloth-Qwen3.5-4B-loom", "Qwen3.5-4B", 4.1, "small, but a weak agent. Apache 2.0 license"),
 ];
 
 // Returns the profile to use, or None when the user cancels. Saves only on success.
@@ -37,24 +44,35 @@ pub fn run(cfg: &mut Config, file: &Path, question_waits: bool) -> Result<Option
     if results.no_runner > 0 {
         local_note += &format!(". {} more need Ollama to run", results.no_runner);
     }
+    let servers = mcp::known(&home());
+    let mcp_note = match servers.len() {
+        0 => "add one with `a --add-mcp`".to_string(),
+        n => format!("{n} found. All are off until you select them"),
+    };
     let rows = [
         row("", "Use a local model that you have", local_note),
         row("", "Download a local model for the built-in \x1b[1;36mA\x1b[0mgent", "from Hugging Face. Private"),
         row("", "Connect to a model server", "any OpenAI-compatible address"),
         row("", "Use other agents", agent_note),
+        row("", "Select MCP tools for the built-in agent", mcp_note),
     ];
-    let mut marks = vec![!local.is_empty(), local.is_empty(), false, false];
+    let mut marks = vec![!local.is_empty(), local.is_empty(), false, false, false];
     'start: loop {
         let Some(steps) = ui::check(title, &rows, marks.clone())? else { return Ok(None) };
         marks = (0..rows.len()).map(|i| steps.contains(&i)).collect();
-        let mut draft = Config { profiles: cfg.profiles.clone(), ..Default::default() };
+        let mut draft = Config { profiles: cfg.profiles.clone(), mcp: cfg.mcp.clone(), ..Default::default() };
         let mut first = None;
         for step in steps {
             let done = match step {
                 0 => use_local(&mut draft, &local),
                 1 => use_download(&mut draft),
                 2 => use_server(&mut draft),
-                _ => use_agents(&mut draft, &agents),
+                3 => use_agents(&mut draft, &agents),
+                _ => match use_mcp(&mut draft, &servers) {
+                    Ok(true) => continue,
+                    Ok(false) => Ok(None),
+                    Err(e) => Err(e),
+                },
             };
             match done {
                 Ok(Some(name)) => first = first.or(Some(name)),
@@ -66,11 +84,49 @@ pub fn run(cfg: &mut Config, file: &Path, question_waits: bool) -> Result<Option
                 }
             }
         }
-        cfg.profiles = draft.profiles;
+        (cfg.profiles, cfg.mcp) = (draft.profiles, draft.mcp);
+        let first = first.or(cfg.last.clone()).filter(|n| cfg.profiles.contains_key(n));
         cfg.last = first.clone();
         cfg.save(file)?;
+        if first.is_none() {
+            ui::say("The tools are saved. Now set up a model.");
+            marks = vec![!local.is_empty(), local.is_empty(), false, false, false];
+            continue;
+        }
         return Ok(first);
     }
+}
+
+// Saves which servers are on. False means back.
+fn use_mcp(cfg: &mut Config, known: &[(String, mcp::Server)]) -> Result<bool> {
+    let mut all: Vec<(String, mcp::Server)> = cfg.mcp.iter().filter(|(_, s)| s.from.is_none()).map(|(n, s)| (n.clone(), s.clone())).collect();
+    let own = |all: &[(String, mcp::Server)], n: &str| all.iter().any(|(a, _)| a == n);
+    let more: Vec<_> = known.iter().filter(|(n, _)| !own(&all, n)).cloned().collect();
+    all.extend(more);
+    if all.is_empty() {
+        bail!("No MCP server found. Add one with `a --add-mcp <name> <command or address>`.");
+    }
+    let mut rows: Vec<Row> = all
+        .iter()
+        .map(|(n, s)| {
+            // Only the program or the host, because the rest can have a key in it.
+            let what = s.url.as_deref().map_or(s.command.first().cloned().unwrap_or_default(), |u| u.split('/').take(3).collect::<Vec<_>>().join("/"));
+            row("", n, format!("{what}   {}", s.from.as_ref().map_or("added by you".into(), |f| format!("from {f}"))))
+        })
+        .collect();
+    rows.push(row("", "None", "turn all of them off"));
+    let marks = all.iter().map(|(n, _)| cfg.mcp.get(n).is_some_and(|s| !s.off)).chain([false]).collect();
+    let Some(picked) = ui::check("Which MCP servers can the agent use?", &rows, marks)? else { return Ok(false) };
+    let none = picked.contains(&all.len());
+    for (i, (name, s)) in all.into_iter().enumerate() {
+        let off = none || !picked.contains(&i);
+        match cfg.mcp.get_mut(&name) {
+            Some(old) => old.off = off,
+            None if !off => drop(cfg.mcp.insert(name, mcp::Server { from: s.from, ..Default::default() })),
+            None => {}
+        }
+    }
+    Ok(true)
 }
 
 fn use_local(cfg: &mut Config, local: &[Found]) -> Result<Option<String>> {
@@ -90,12 +146,67 @@ fn use_local(cfg: &mut Config, local: &[Found]) -> Result<Option<String>> {
             .map_err(|e| anyhow::anyhow!("LM Studio does not answer: {e}"))?;
         profile.model = Some(find::match_id(&ids, file).context("LM Studio does not list this model")?);
     } else if profile.start.first().is_some_and(|s| s == "llama-server") {
-        fetch::install_llama()?;
+        fetch::install(&fetch::LLAMA)?;
     }
     Ok(Some(cfg.add(&f.name, profile)))
 }
 
 fn use_download(cfg: &mut Config) -> Result<Option<String>> {
+    let mut engines: Vec<(&str, &str)> = vec![("llama.cpp", "has the most models")];
+    if fetch::gufo_runs_on(&fetch::cpu()) {
+        engines.insert(0, ("gufo", "the fastest for the GPU of this computer"));
+    }
+    if which::which("flm").is_ok() {
+        engines.push(("FastFlowLM", "uses the NPU, so the GPU stays free"));
+    }
+    loop {
+        let rows: Vec<Row> = engines.iter().map(|e| row("", e.0, e.1)).collect();
+        // One possible engine is not a question.
+        let i = if rows.len() == 1 { Some(0) } else { ui::choose("Which engine runs the model?", &rows, 0)? };
+        let Some(i) = i else { return Ok(None) };
+        let done = match engines[i].0 {
+            "gufo" => gufo_download(cfg)?,
+            "FastFlowLM" => flm_download(cfg)?,
+            _ => llama_download(cfg)?,
+        };
+        if done.is_some() || rows.len() == 1 {
+            return Ok(done);
+        }
+    }
+}
+
+// Runs a program that shows its own progress.
+fn show_run(program: &Path, args: &[&str]) -> Result<()> {
+    let done = std::process::Command::new(program).args(args).status()?;
+    if !done.success() {
+        bail!("{} {} failed with {done}", program.display(), args.join(" "));
+    }
+    Ok(())
+}
+
+fn gufo_download(cfg: &mut Config) -> Result<Option<String>> {
+    let rows: Vec<Row> = GUFO_DOWNLOADS.iter().map(|d| row("Suggested", d.1, format!("{:.1} GB, {}", d.2, d.3))).collect();
+    let Some(i) = ui::choose("Download a model for gufo", &rows, 0)? else { return Ok(None) };
+    let (id, name, ..) = GUFO_DOWNLOADS[i];
+    show_run(&fetch::install(&fetch::GUFO)?, &["model", "install", id])?;
+    Ok(Some(cfg.add(name, find::gufo_profile(id))))
+}
+
+fn flm_download(cfg: &mut Config) -> Result<Option<String>> {
+    let mut found = find::flm_models(&find::flm_list("not-installed"), false);
+    // Above about 10 GB, a model is too slow for this.
+    found.retain(|f| f.size < 10_000_000_000);
+    found.sort_by_key(|f| f.size);
+    if found.is_empty() {
+        bail!("FastFlowLM lists no more models");
+    }
+    let rows: Vec<Row> = found.iter().map(|f| row("", &f.name, &f.note)).collect();
+    let Some(i) = ui::choose("Download a model for FastFlowLM", &rows, 0)? else { return Ok(None) };
+    show_run(&which::which("flm")?, &["pull", &found[i].name])?;
+    Ok(Some(cfg.add(&found[i].name, found[i].profile.clone())))
+}
+
+fn llama_download(cfg: &mut Config) -> Result<Option<String>> {
     loop {
         let mut rows: Vec<Row> =
             DOWNLOADS.iter().map(|d| row("Suggested", d.1, format!("{:.1} GB, {}", d.2, d.3))).collect();
@@ -111,7 +222,7 @@ fn use_download(cfg: &mut Config) -> Result<Option<String>> {
         };
         let Some((repo, build)) = picked else { continue };
         ui::say(&format!("Saving to ~/.models. Ctrl+C stops, and the next try continues. ({:.1} GB)", build.size() as f64 / 1e9));
-        fetch::install_llama()?;
+        fetch::install(&fetch::LLAMA)?;
         let file = fetch::model(&repo, &build)?;
         let profile = find::gguf_profile(&file);
         return Ok(Some(cfg.add(&build.name, profile)));

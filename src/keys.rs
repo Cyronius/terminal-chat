@@ -7,6 +7,8 @@ pub enum Key {
     Backspace,
     Esc,
     Tab,
+    // The left button at a column and row, from 0. None is any other mouse event.
+    Mouse(Option<(u16, u16)>),
     // A terminal's answer to a query, which the inner program waits for.
     Reply,
     // Key releases and lone modifier keys.
@@ -18,6 +20,19 @@ pub enum Key {
 pub struct Decoder {
     rest: Vec<u8>,
     high: Option<u16>,
+    // Windows can send a sequence, such as a mouse report, as one key event for each character.
+    inner: Vec<u8>,
+    inner_raw: Vec<u8>,
+}
+
+// The character of an event that has no real key.
+fn wrapped(event: &[u8]) -> Option<u8> {
+    let args = std::str::from_utf8(event.strip_prefix(b"\x1b[")?.strip_suffix(b"_")?).ok()?;
+    let n: Vec<u32> = args.split(';').map(|p| p.parse().unwrap_or(0)).collect();
+    match n[..] {
+        [0, 0, c, 1, ..] if c < 0x80 && c != 0 => Some(c as u8),
+        _ => None,
+    }
 }
 
 impl Decoder {
@@ -29,8 +44,20 @@ impl Decoder {
         while i < buf.len() {
             match self.one(&buf[i..]) {
                 Some((key, n)) => {
-                    keys.push((key, buf[i..i + n].to_vec()));
+                    let raw = &buf[i..i + n];
                     i += n;
+                    match wrapped(raw) {
+                        Some(c) if c == 0x1b || !self.inner.is_empty() => {
+                            self.inner.push(c);
+                            self.inner_raw.extend_from_slice(raw);
+                            let inner = self.inner.clone();
+                            if let Some((key, _)) = self.one(&inner) {
+                                self.inner.clear();
+                                keys.push((key, std::mem::take(&mut self.inner_raw)));
+                            }
+                        }
+                        _ => keys.push((key, raw.to_vec())),
+                    }
                 }
                 None => {
                     self.rest = buf[i..].to_vec();
@@ -43,10 +70,14 @@ impl Decoder {
 
     // Alt+A is Esc then "a", and the two can arrive in separate reads.
     pub fn lone_esc(&self) -> bool {
-        self.rest == [0x1b]
+        self.rest == [0x1b] || self.inner == [0x1b]
     }
 
     pub fn take_esc(&mut self) -> Vec<(Key, Vec<u8>)> {
+        if self.inner == [0x1b] {
+            self.inner.clear();
+            return vec![(Key::Esc, std::mem::take(&mut self.inner_raw))];
+        }
         self.rest.clear();
         vec![(Key::Esc, vec![0x1b])]
     }
@@ -58,6 +89,7 @@ impl Decoder {
                 let end = b[2..].iter().position(|c| (0x40..=0x7e).contains(c))? + 2;
                 let args = std::str::from_utf8(&b[2..end]).unwrap_or("");
                 let key = match b[end] {
+                    b'M' | b'm' if args.starts_with('<') => Key::Mouse(click(&args[1..], b[end])),
                     b'_' => self.win32(args),
                     b'R' | b'c' | b'n' | b'y' | b't' => Key::Reply,
                     b'I' | b'O' => Key::Ignore,
@@ -116,6 +148,14 @@ impl Decoder {
     }
 }
 
+fn click(args: &str, end: u8) -> Option<(u16, u16)> {
+    let n: Vec<u16> = args.split(';').filter_map(|p| p.parse().ok()).collect();
+    match n[..] {
+        [0, x, y] if end == b'M' => Some((x.checked_sub(1)?, y.checked_sub(1)?)),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -130,7 +170,20 @@ mod tests {
         let win = b"\x1b[65;30;97;1;0;1_\x1b[65;30;97;0;0;1_\x1b[32;57;32;1;0;1_\x1b[13;28;13;1;0;1_";
         assert_eq!(keys(win), [Key::Char('a'), Key::Ignore, Key::Char(' '), Key::Enter]);
         assert_eq!(keys(b"\x1ba"), [Key::Alt('a')]);
+        assert_eq!(keys(b"\x1b[<0;5;2M\x1b[<0;5;2m\x1b[<2;5;2M"), [Key::Mouse(Some((4, 1))), Key::Mouse(None), Key::Mouse(None)]);
         assert_eq!(keys(b"\x1b[65;30;97;1;2;1_"), [Key::Alt('a')]);
+    }
+
+    // Traces: ASK-SUGGEST
+    #[test]
+    fn a_sequence_in_single_key_events_is_one_key() {
+        let wrap = |s: &str| s.bytes().map(|b| format!("\x1b[0;0;{b};1;0;1_")).collect::<String>();
+        let mut d = Decoder::default();
+        let click = wrap("\x1b[<0;5;2M");
+        assert_eq!(d.push(format!("{click}{}", wrap("x")).as_bytes()), [(Key::Mouse(Some((4, 1))), click.into_bytes()), (Key::Char('x'), wrap("x").into_bytes())]);
+        assert!(d.push(wrap("\x1b").as_bytes()).is_empty() && d.lone_esc());
+        assert_eq!(d.take_esc(), [(Key::Esc, wrap("\x1b").into_bytes())]);
+        assert_eq!(d.push(wrap("\x1b[12;1R").as_bytes())[0].0, Key::Reply);
     }
 
     #[test]

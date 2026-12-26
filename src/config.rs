@@ -13,6 +13,17 @@ pub struct Config {
     // Commands that the agent may never run, such as "git push".
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub deny: Vec<String>,
+    // Commands that never ask, in every project.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub allow: Vec<String>,
+    // `false` makes commands that only read ask too.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub read_only: Option<bool>,
+    // The same as `allow`, for one project folder.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub projects: BTreeMap<String, Vec<String>>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub mcp: crate::mcp::Servers,
     pub profiles: BTreeMap<String, Profile>,
 }
 
