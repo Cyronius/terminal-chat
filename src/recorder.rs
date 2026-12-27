@@ -468,7 +468,7 @@ fn full_text(p: &mut vt100::Parser) -> String {
 }
 
 // Only this user can read it, because it has everything that was on the screen.
-fn private_folder(name: &std::path::Path) -> Result<PathBuf> {
+pub fn private_folder(name: &std::path::Path) -> Result<PathBuf> {
     #[cfg_attr(windows, allow(unused_mut))]
     let mut b = std::fs::DirBuilder::new();
     #[cfg(unix)]
@@ -505,6 +505,10 @@ fn run_in(program: &[String], question: Option<String>, dir: &std::path::Path) -
     let depth = std::env::var(DEPTH).ok().and_then(|d| d.parse().ok()).filter(|_| std::env::var_os(SESSION).is_some());
     cmd.env(DEPTH, (depth.unwrap_or(0u32) + 1).to_string());
     std::fs::write(dir.join("program"), program.join("\n"))?;
+    if shell == shells::Kind::PowerShell {
+        let file = dir.join("names");
+        std::thread::spawn(move || shells::list_powershell(Some(&file)));
+    }
     let mut child = pair.slave.spawn_command(cmd)?;
     drop(pair.slave);
     let mut reader = pair.master.try_clone_reader()?;

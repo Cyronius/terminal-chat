@@ -7,7 +7,7 @@ use tree_sitter::{Node, Parser};
 
 pub const EDITS: &str = "edits in the project";
 
-const WITH_SUBCOMMANDS: &[&str] = &["git", "cargo", "npm", "pnpm", "yarn", "dotnet", "docker", "kubectl", "gh", "go", "uv"];
+pub const WITH_SUBCOMMANDS: &[&str] = &["git", "cargo", "npm", "pnpm", "yarn", "dotnet", "docker", "kubectl", "gh", "go", "uv"];
 
 // The next word of these is a script, a program or a setting, so a rule covers only the exact command.
 const EXACT: &[&str] = &["run", "exec", "x", "dlx", "tool", "api", "config", "alias", "compose", "run-script", "pip"];
@@ -28,6 +28,7 @@ pub struct Parsed {
     writes: bool,
     unclear: bool,
     broken: bool,
+    chain: bool,
 }
 
 pub fn parse(command: &str, shell: Kind) -> Parsed {
@@ -101,6 +102,7 @@ impl Parsed {
 
     fn powershell(&mut self, n: Node, s: &str) {
         if n.kind() != "command" {
+            self.chain |= matches!(n.kind(), "&&" | "||");
             let plain = ["program", "statement_list", "pipeline", "pipeline_chain", "pipeline_chain_tail", "empty_statement", "comment"];
             self.unclear |= if n.is_named() { !plain.contains(&n.kind()) } else { n.kind() == "&" };
             children(n).into_iter().for_each(|c| self.powershell(c, s));
@@ -155,6 +157,14 @@ impl Parsed {
     // Has a program, and no quote or block that stays open.
     pub fn is_whole(&self) -> bool {
         !self.broken && !self.parts.is_empty()
+    }
+
+    pub fn has_chain(&self) -> bool {
+        self.chain
+    }
+
+    pub fn parts(&self) -> impl Iterator<Item = &Vec<Option<String>>> {
+        self.parts.iter()
     }
 
     // The programs that the command starts, as the user wrote them.

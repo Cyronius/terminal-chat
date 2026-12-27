@@ -1,3 +1,4 @@
+use crate::check;
 use crate::mcp::Mcp;
 use crate::permit::{self, Rules, EDITS};
 use crate::shells;
@@ -85,6 +86,8 @@ pub fn definitions(skills: &[Skill], mcp: &Mcp, outputs: bool) -> Value {
         tool("write_file", "Create a file, or replace all of it.",
             json!({"path": text("File path"), "content": text("Complete content")}), &["path", "content"]),
         tool("run", "Run one command in the user's shell. It starts in the current folder, so do not use cd first. It cannot ask for input.",
+            json!({"command": text("The command")}), &["command"]),
+        tool("check_command", "Check that the programs and options in a command exist. It does not run the command.",
             json!({"command": text("The command")}), &["command"]),
     ]);
     let Some(a) = all.as_array_mut() else { return all };
@@ -174,7 +177,7 @@ impl Tools {
     pub fn permission(&self, name: &str, args: &Value) -> Permission {
         let path = self.path(args["path"].as_str().unwrap_or("."));
         let what = match name {
-            "load_skill" | "session_output" => return Permission::Allow,
+            "load_skill" | "session_output" | "check_command" => return Permission::Allow,
             "read_file" | "list_folder" | "search" if self.inside(&path) || self.loaded.iter().any(|f| path.starts_with(f)) => {
                 return Permission::Allow;
             }
@@ -214,6 +217,7 @@ impl Tools {
                 format!("{} {}\n{}", if old.is_empty() { "create" } else { "change" }, path.display(), diff(&old, &new))
             }
             "run" => format!("run  {}", show(arg(args, "command")?)),
+            "check_command" => format!("check  {}", show(arg(args, "command")?)),
             "session_output" => format!("output  #{}", args["number"]),
             "load_skill" => format!("skill  {}", show(arg(args, "name")?)),
             _ if self.mcp.tools.iter().any(|t| t.full == name) => {
@@ -322,6 +326,11 @@ impl Tools {
                 n if self.skills.iter().any(|s| s.name == n && s.hidden) => bail!("only the user can start this skill"),
                 n => self.load_skill(n),
             },
+            "check_command" => Ok(match check::command(arg(args, "command")?, shells::current()) {
+                None => "no problem found. This does not show that it does the right thing".into(),
+                Some(w) if w.real.is_empty() => w.what,
+                Some(w) => format!("{}. These exist:\n{}", w.what, w.real.trim_end()),
+            }),
             "run" => run(arg(args, "command")?, &self.folder, stop),
             _ if self.mcp.tools.iter().any(|t| t.full == name) => {
                 Ok(shorten(&self.mcp.call(name, args, stop)?, MAX_RESULT))

@@ -1,9 +1,11 @@
 use crate::permit;
 use crate::shells::Kind;
 
-const MAX: usize = 400;
+// A longer one is a small model that thinks aloud.
+const MAX: usize = 300;
 
-// The one command in an answer. The model should write it on its own line after "$ ", but small models forget that.
+// The one command in an answer, also when it is wrong: `check` decides about that. The model should write it on its own line after "$ ",
+// but small models forget that.
 pub fn find(answer: &str, shell: Kind) -> Option<String> {
     pick(answer, shell, &|p| which::which(p).is_ok())
 }
@@ -15,6 +17,7 @@ fn pick(answer: &str, shell: Kind, exists: &dyn Fn(&str) -> bool) -> Option<Stri
         found.extend(answer.lines().filter_map(|l| l.trim().strip_prefix('`')?.strip_suffix('`')).filter(|l| !l.contains('`')));
     }
     let line = answer.trim();
+    let bare = found.is_empty();
     if found.is_empty() && line.lines().count() == 1 && !line.ends_with(['.', '?', '!', ':']) && !line.starts_with(|c: char| c.is_uppercase() && !is_cmdlet(line)) {
         found = vec![line];
     }
@@ -28,13 +31,11 @@ fn pick(answer: &str, shell: Kind, exists: &dyn Fn(&str) -> bool) -> Option<Stri
         Kind::PowerShell => is_cmdlet(p) || permit::Parsed::is_alias(p),
         _ => BUILT_IN.contains(p),
     };
-    // A small model can join two commands, with the next "$ " still between them.
-    let joined = command.contains(" $ ") || command.contains("think>");
-    let clean = command.len() <= MAX && !command.contains(char::is_control) && !joined;
-    (clean && shell != Kind::Other && parsed.is_whole() && parsed.programs().iter().all(known)).then(|| command.into())
+    let clean = command.chars().count() < MAX && !command.contains(char::is_control);
+    (clean && shell != Kind::Other && (!bare || (parsed.is_whole() && parsed.programs().iter().all(known)))).then(|| command.into())
 }
 
-const BUILT_IN: &[&str] = &[
+pub const BUILT_IN: &[&str] = &[
     "cd", "echo", "export", "unset", "source", ".", "alias", "unalias", "type", "command", "history", "jobs", "fg", "bg", "kill", "wait", "ulimit", "umask", "set", "shopt", "setopt", "printf",
     "read", "test", "[", "true", "false", "pwd", "pushd", "popd", "dirs", "eval", "exec", "hash", "time", "disown",
 ];
@@ -72,28 +73,6 @@ fn has_gap(command: &str) -> bool {
     })
 }
 
-// For llama.cpp: text, then perhaps one command in which every quote and bracket is closed.
-pub fn grammar(shell: Kind) -> String {
-    let (plain, escape) = match shell {
-        Kind::PowerShell => (r#"[^'"`\n(){}]"#, r#""`" [^\n]"#),
-        _ => (r#"[^'"`\\\n(){}]"#, r#""\\" [^\n]"#),
-    };
-    let inside = match shell {
-        Kind::PowerShell => r#"[^"`\n]"#,
-        _ => r#"[^"\\\n]"#,
-    };
-    format!(
-        r#"root ::= think? line ("\n" line)* ("\n$ " command)?
-think ::= "<think>" ([^<] | "<" [^/])* "</think>" "\n"*
-line ::= ([^$\n] [^\n]*)?
-command ::= first piece*
-first ::= [a-zA-Z.&~/_]
-piece ::= {plain} | escape | "'" [^'\n]* "'" | "\"" ({inside} | escape)* "\"" | "(" piece* ")" | "{{" piece* "}}"
-escape ::= {escape}
-"#
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -111,14 +90,12 @@ mod tests {
         assert_eq!(power("Get-ChildItem -Recurse | Sort-Object Length").as_deref(), Some("Get-ChildItem -Recurse | Sort-Object Length"));
         assert_eq!(power("$ netstat -ano\nThen:\n$ taskkill /PID <pid>\nThe best:\n$ netstat -ano").as_deref(), Some("netstat -ano"));
         assert_eq!(find("$ cd sub && ls").as_deref(), Some("cd sub && ls"));
-        assert_eq!(find("$ del /s /q *.tmp"), None);
-        assert_eq!(find("$ ls && $ git log"), None);
-        assert_eq!(find("$ git log # the log</think>$ ls"), None);
+        assert_eq!(find("$ del /s /q *.tmp").as_deref(), Some("del /s /q *.tmp"));
         assert!(power("$ del a.tmp").is_some() && power("Nothing uses it") == None);
         assert_eq!(find("`$ ls`").as_deref(), Some("ls"));
         assert_eq!(power("x\nPS> Get-Item 'a b'").as_deref(), Some("Get-Item 'a b'"));
         for a in [
-            "no command", "Use `ls` or `pwd` here", "`ls`\n`pwd`", "Nothing is listening on port 3000", "git shows this after a checkout.", "$ ls\n$ pwd", "$ echo 'open", "$ git checkout <branch>", "$ ls\u{1b}[2K", "$ ", "costs $ 5 now", "```\na\nb\n```", "```\nls\n```\n```\npwd\n```", "$ if true; then",
+            "no command", "del is not here", "Use `ls` or `pwd` here", "`ls`\n`pwd`", "Nothing is listening on port 3000", "git shows this after a checkout.", "$ ls\n$ pwd", "$ git checkout <branch>", "$ ls\u{1b}[2K", "$ ", "costs $ 5 now", "```\na\nb\n```", "```\nls\n```\n```\npwd\n```",
         ] {
             assert_eq!(find(a), None, "{a}");
         }

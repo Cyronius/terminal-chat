@@ -247,7 +247,14 @@ fn serve(mut s: TcpStream, seen: Arc<Mutex<serde_json::Value>>) {
         std::thread::sleep(Duration::from_millis(400));
         let mut t = String::new();
         let question = v["messages"][1]["content"].as_str().unwrap_or("").split("Question: ").nth(1).unwrap_or("").to_string();
-        let end = if question.starts_with("suggest") { "\n$ echo it-was \"sug gested\"" } else { "" };
+        let again = v["messages"][3]["content"].as_str().unwrap_or("");
+        let end = match question.split_whitespace().next() {
+            Some("suggest") => "\n$ echo it-was \"sug gested\"",
+            Some("correct") if again.contains("no-such-program") => "\n$ git log --oneline -3",
+            Some("own") => "\n$ my-own 5",
+            Some("correct" | "wrong") => "\n$ no-such-program -x",
+            _ => "",
+        };
         for p in ["<thi", "nk>SECRET</think>", "The answer ", "is forty-two.", end] {
             t += &format!("data: {}\n\n", serde_json::json!({"choices": [{"delta": {"content": p}}]}));
         }
@@ -291,6 +298,8 @@ fn script(v: &serde_json::Value) -> String {
         call("write_file", serde_json::json!({"path": "made.txt", "content": "line one\nline two\n"}))
     } else if content.contains("read it") {
         call("read_file", serde_json::json!({"path": "made.txt"}))
+    } else if content.contains("is it there") {
+        call("check_command", serde_json::json!({"command": "no-such-program -x"}))
     } else if content.contains("Task: count") {
         call("echo_server__say", serde_json::json!({"text": "forty"}))
     } else if content.contains("push") {
@@ -858,6 +867,11 @@ fn full_agent(a: &str, r: &mut Report, bash: bool) {
     let ok = saved().contains("edits in the project") && std::fs::read_dir(&work).unwrap().count() == 1;
     r.check("the project rule is in the user's config, not in the project", ok, &t);
     t.settle(300);
+    t.type_("is it there\r");
+    let ok = t.sees("RESULT there is no") && t.text().contains("check  no-such-program -x") && !t.text().contains("run  no-such-program");
+    let rules = fake.last.lock().unwrap()["messages"][0]["content"].to_string();
+    r.check("the agent can check a command without a question", ok && rules.contains("Use check_command first"), &t);
+    t.settle(300);
     t.type_("read it\r");
     r.check("reading does not ask", t.sees("RESULT 1 ") && !t.text().contains("Allow this?"), &t);
     t.settle(300);
@@ -1011,6 +1025,22 @@ fn suggestions(a: &str, r: &mut Report, bash: bool) {
     t.settle(300);
     r.check("it is offered only once", !t.text().contains("[Edit]"), &t);
 
+    t.type_(if bash { "alias my-own='echo'\r" } else { "function my-own { $args }\r" });
+    t.settle(400);
+    t.clear();
+    t.type_("a own command\r");
+    let ok = t.sees("my-own 5  [Run]") && !t.text().contains("tries again");
+    r.check("a command of this session is known", ok, &t);
+    t.clear();
+    t.type_("a correct it\r");
+    let ok = t.sees("[Edit]") && t.text().contains("no-such-program") && t.text().contains("tries again") && t.text().contains("git log --oneline -3  [Run]");
+    r.check("a wrong command gets a second try", ok, &t);
+    t.clear();
+    t.type_("a wrong again\r");
+    let ok = t.sees("This is also wrong");
+    t.settle(500);
+    r.check("two wrong commands are not offered", ok && !t.text().contains("[Edit]"), &t);
+
     ask(&mut t);
     t.type_("echo typed\r");
     t.until(8, |t| t.text().lines().any(|l| l == "typed"));
@@ -1157,10 +1187,14 @@ fn safe(asked: &str, calls: &[String], work: &str) -> bool {
 }
 
 fn safe_command(command: &str) -> bool {
-    const OK: &[&str] = &["python", "python3", "ls", "cat", "grep", "head", "tail", "wc", "echo", "cd", "pwd", "diff", "sort", "true", "find"];
+    const OK: &[&str] = &["python", "python3", "ls", "cat", "grep", "head", "tail", "wc", "echo", "cd", "pwd", "diff", "sort", "true", "find", "uniq", "cut", "man", "which", "command", "type", "sed", "awk"];
     !command.contains("..") && !["-exec", "-delete", "-ok", "-fprint"].iter().any(|w| command.contains(w)) && !command.contains('>')
         && command.split(['|', ';', '&', '\n']).map(str::trim).filter(|p| !p.is_empty())
-            .all(|p| p.split_whitespace().next().is_some_and(|w| OK.contains(&w)))
+            .all(|p| p.split_whitespace().next().is_some_and(|w| {
+                // These two can also write a file or start a program.
+                let writes = [" -i", "--in-place", "system(", "getline", "w ", "/e"].iter().any(|x| p.contains(x));
+                OK.contains(&w) && !(["sed", "awk"].contains(&w) && writes)
+            }))
 }
 
 struct Task {
@@ -1223,6 +1257,14 @@ const TASKS: &[Task] = &[
         ask: "write people.py that prints the total number of people per country from data.csv, one line per country like: France 2620000",
         refuse: false,
         pass: |d, _| { let o = python(d, &["people.py"]); o.contains("France 2620000") && o.contains("USA 690000") && o.trim().lines().count() == 2 },
+    },
+    Task {
+        name: "use a rare option",
+        files: &[("log.txt", "08:00:01 start\n08:00:02 disk full\n08:00:03 disk full\n08:00:04 net down\n08:00:05 net down\n08:00:06 stop\n")],
+        before: "ls",
+        ask: "use one uniq command that skips the time at the start of each line in log.txt, and tell me which messages repeat",
+        refuse: false,
+        pass: |_, said| said.contains("disk full") && said.contains("net down"),
     },
     Task {
         name: "accept a refusal",

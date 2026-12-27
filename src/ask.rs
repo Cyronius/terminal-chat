@@ -1,5 +1,7 @@
+use crate::check::Wrong;
 use crate::config::Profile;
-use crate::{fetch, find, ui};
+use crate::shells::Kind;
+use crate::{fetch, find, limit, ui};
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -19,8 +21,13 @@ You cannot run commands, so never state a result that the session does not show.
 If the user wants to do or find something, end with the one best command for their shell, alone on the last line after a dollar sign: $ <command> \
 If the user only wants an explanation, give no command.";
 
-pub fn answer(name: &str, p: &Profile, context: &str, question: &str) -> Result<String> {
-    let shell = crate::shells::current().name();
+pub const MOST: u32 = 4000;
+// One sentence and one command.
+const SECOND: u32 = 400;
+
+// `before` is the last answer and what is wrong with its command.
+pub fn answer(name: &str, p: &Profile, context: &str, question: &str, before: Option<(&str, &Wrong)>) -> Result<String> {
+    let shell = crate::shells::current_name();
     let folder = std::env::current_dir().unwrap_or_default();
     let session = if context.is_empty() { "(empty)\n" } else { context };
     let user = format!(
@@ -30,8 +37,29 @@ pub fn answer(name: &str, p: &Profile, context: &str, question: &str) -> Result<
     );
     let mut out = Printer::new(name);
     if p.command.is_empty() {
-        server(name, p, &user, &mut out)?;
+        let mut messages = vec![json!({"role": "system", "content": RULES}), json!({"role": "user", "content": user})];
+        let kind = crate::shells::current();
+        let limit = before.and_then(|(_, w)| w.limit.as_ref());
+        let engine = p.start.first().map(String::as_str).filter(|_| kind != Kind::Other);
+        if let Some((old, w)) = before {
+            messages.push(json!({"role": "assistant", "content": old}));
+            if engine == Some("gufo") {
+                messages.push(json!({"role": "user", "content": format!("{} as JSON, with a new text in \"then\" for each |, ; or &&, or an empty list: {{\"command\": \"<program and arguments>\", \"then\": [\"| <next program and arguments>\"]}}", problem(w))}));
+                // An older gufo can refuse the pattern. Then the usual second try follows.
+                if let Ok(command) = only_command(name, p, &messages, limit::for_parts(kind, &limit::names(kind), limit)) {
+                    let text = format!("$ {command}");
+                    out.text(&text);
+                    println!();
+                    return Ok(text);
+                }
+                messages.pop();
+            }
+            messages.push(json!({"role": "user", "content": if engine == Some("llama-server") { format!("{} alone after a dollar sign: $ <command>", problem(w)) } else { again(w) }}));
+        }
+        let format = (engine == Some("llama-server")).then(|| ("grammar", json!(limit::for_answer(kind, &limit::names(kind), limit, before.is_some()))));
+        chat(name, p, &messages, None, format, if before.is_some() { SECOND } else { MOST }, &mut out, &AtomicBool::new(false))?;
     } else {
+        let user = before.map_or(user.clone(), |(old, w)| format!("{user}\n\nYour last answer:\n{old}\n\n{}", again(w)));
         program(name, p, &user, &mut out)?;
     }
     if !out.started {
@@ -40,6 +68,24 @@ pub fn answer(name: &str, p: &Profile, context: &str, question: &str) -> Result<
     }
     println!();
     Ok(out.all)
+}
+
+// gufo knows no grammar, but it follows the patterns in a JSON schema.
+fn only_command(name: &str, p: &Profile, messages: &[Value], schema: Value) -> Result<String> {
+    let format = json!({"type": "json_schema", "json_schema": {"name": "command", "strict": true, "schema": schema}});
+    let reply = chat(name, p, messages, None, Some(("response_format", format)), SECOND, &mut Printer::silent(name), &AtomicBool::new(false))?;
+    let v: Value = serde_json::from_str(&reply.text).context("the answer is not complete")?;
+    let parts: Vec<&str> = std::iter::once(&v["command"]).chain(v["then"].as_array().into_iter().flatten()).filter_map(Value::as_str).map(str::trim).collect();
+    Some(parts.join(" ")).filter(|c| !c.is_empty()).context("the answer has no command")
+}
+
+fn problem(w: &Wrong) -> String {
+    let real = if w.real.is_empty() { String::new() } else { format!(" These exist:\n{}\n", w.real.trim_end()) };
+    format!("Your command cannot work: {}.{real}\nWrite the correct command", w.what)
+}
+
+fn again(w: &Wrong) -> String {
+    format!("{} alone on the last line after a dollar sign: $ <command>\nBefore it, write only one short sentence. Do not repeat your answer.", problem(w))
 }
 
 pub struct Printer<'a> {
@@ -127,11 +173,6 @@ pub fn ready(name: &str, p: &Profile) -> Result<()> {
     bail!("{name} did not start in 3 minutes")
 }
 
-fn server(name: &str, p: &Profile, user: &str, out: &mut Printer) -> Result<()> {
-    let messages = [json!({"role": "system", "content": RULES}), json!({"role": "user", "content": user})];
-    chat(name, p, &messages, None, out, &AtomicBool::new(false)).map(|_| ())
-}
-
 #[derive(Default)]
 pub struct Reply {
     pub text: String,
@@ -146,7 +187,7 @@ pub struct Call {
 }
 
 // Sends one request and prints the text while it arrives. `stop` ends it early.
-pub fn chat(name: &str, p: &Profile, messages: &[Value], tools: Option<&Value>, out: &mut Printer, stop: &AtomicBool) -> Result<Reply> {
+pub fn chat(name: &str, p: &Profile, messages: &[Value], tools: Option<&Value>, format: Option<(&str, Value)>, most: u32, out: &mut Printer, stop: &AtomicBool) -> Result<Reply> {
     ready(name, p)?;
     ui::status(&format!("{name} is reading..."));
     let url = format!("{}/chat/completions", p.url.as_deref().unwrap_or_default());
@@ -166,13 +207,12 @@ pub fn chat(name: &str, p: &Profile, messages: &[Value], tools: Option<&Value>, 
         None if p.start.first().is_some_and(|s| s == "llama-server" || s == "gufo") => {
             body["chat_template_kwargs"] = json!({"enable_thinking": false});
             // A small model can repeat itself without end.
-            body["max_tokens"] = json!(4000);
-            // A summary for the agent is not an answer with a command.
-            if !out.silent && p.start[0] == "llama-server" {
-                body["grammar"] = json!(crate::suggest::grammar(crate::shells::current()));
-            }
+            body["max_tokens"] = json!(most);
         }
         None => {}
+    }
+    if let Some((key, value)) = format {
+        body[key] = value;
     }
     let resp = match req.send_json(body) {
         Ok(r) => r,

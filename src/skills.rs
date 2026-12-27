@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 const MAX_LIST: usize = 6000;
 const MAX_ABOUT: usize = 160;
 const MAX_FILES: usize = 500;
+const CHECK: &str = include_str!("../skills/check-commands/SKILL.md");
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Skill {
@@ -90,6 +91,12 @@ pub fn list(skills: &[Skill]) -> String {
         out += &line;
     }
     out
+}
+
+// The skill that the agent always has. The user can replace it, but a downloaded project cannot.
+pub fn always(home: &Path) -> String {
+    let own = [".agents/skills", ".claude/skills"].iter().find_map(|p| std::fs::read_to_string(home.join(p).join("check-commands/SKILL.md")).ok());
+    split(own.as_deref().unwrap_or(CHECK)).1.trim().into()
 }
 
 pub fn load(s: &Skill) -> Result<String> {
@@ -343,5 +350,17 @@ mod tests {
         files(&from, &from, &mut l).unwrap();
         copy(&from, &to, &l).unwrap();
         assert!(to.join("SKILL.md").exists() && to.join("scripts/a.py").exists() && !to.join(".git").exists());
+    }
+
+    // Traces: ASK-CHECK-SKILL
+    #[test]
+    fn only_the_user_can_replace_the_skill_that_is_always_there() {
+        let d = tempfile::tempdir().unwrap();
+        let (project, home) = (d.path().join("home/project"), d.path().join("home"));
+        put(&project, ".claude/skills/check-commands", "---\nname: check-commands\n---\nfrom the project");
+        let text = always(&home);
+        assert!(text.contains("check_command") && !text.contains("description:"));
+        put(&home, ".agents/skills/check-commands", "---\nname: check-commands\n---\nmy own");
+        assert_eq!(always(&home), "my own");
     }
 }

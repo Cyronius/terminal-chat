@@ -1,6 +1,6 @@
 # `a --agent`: a full agent in the terminal
 
-**Status:** steps 1 to 3 are built and tested with a fake model. Not tested with a real model yet.
+**Status:** all steps are done, most of them in `phase-2.md`. Only the fine-tuned model is open.
 **Date:** 2026-12-22
 **Parent plan:** `ask-terminal-assistant.md`
 **Spec impact:** new requirements `ASK-AGENT`, `ASK-AGENT-HANDOFF`, `ASK-AGENT-TOOLS`, `ASK-AGENT-PERMISSION`, `ASK-AGENT-EXTEND`. Changes `ASK-NO-AUTORUN`.
@@ -98,8 +98,8 @@ a -a                               short form
 1. Done: handoff to `claude`, `codex`, `opencode` and `gemini`.
 2. Done: the built-in agent with read, list, search, edit and run.
 3. Done: permission, with "once", "always" and the deny list.
-4. Test real local models on real tasks, such as Qwen3.6-35B-A3B and gemma-4-E4B.
-5. Skills, then MCP with the `rmcp` crate.
+4. Done: six real tasks with real local models. The results are in `phase-2.md`. The user set a maximum of about 10B, so Qwen3.6-35B-A3B is not tested.
+5. Done: skills and MCP, with our own MCP client.
 
 ## Fine-tuned model
 

@@ -1,7 +1,9 @@
 use anyhow::Result;
 use base64::Engine;
 use portable_pty::CommandBuilder;
-use std::path::Path;
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Kind {
@@ -25,6 +27,8 @@ __a_done() { local e=$?; printf '\e]133;D;%s\a' "$e"; return $e; }
 __a_start() {
   local h; h=$(HISTTIMEFORMAT= history 1)
   h=${h#"${h%%[![:space:]]*}"}; h=${h#* }; h=${h# }
+  # So that `a` also knows the aliases and functions of this shell.
+  case $h in a|'a '*) compgen -abkA function >| "$A_SESSION/own" ;; esac
   h=${h//%/%25}; h=${h//$'\n'/%0A}
   printf '\e]133;C;%s\a' "$h"
 }
@@ -54,6 +58,7 @@ unalias a 2>/dev/null; unfunction a 2>/dev/null
 __a_done() { printf '\e]133;D;%s\a' $? }
 __a_start() {
   local h=${1//\%/%25}
+  [[ $1 == a || $1 == 'a '* ]] && print -rl -- ${(k)aliases} ${(k)functions} ${(k)builtins} ${(k)reswords} >| $A_SESSION/own
   printf '\e]133;C;%s\a' "${h//$'\n'/%0A}"
 }
 # Last, because some themes write a new prompt each time.
@@ -74,6 +79,7 @@ function global:prompt {
 }
 function global:PSConsoleHostReadLine {
   $line = & $global:__a_read
+  if ("$line" -match '^\s*a(\s|$)') { [IO.File]::WriteAllLines("$env:A_SESSION/own", [string[]](Get-ChildItem Alias:, Function:).Name) }
   [Console]::Write($global:__a_e + 'C;' + [uri]::EscapeDataString("$line") + [char]7)
   $line
 }
@@ -125,9 +131,60 @@ pub fn current() -> Kind {
 }
 
 pub fn one_command(command: &str) -> std::process::Command {
-    let path = shell_path();
-    let mut c = std::process::Command::new(&path);
-    if Kind::of(&path) == Kind::PowerShell {
+    in_shell(&shell_path(), command)
+}
+
+// Version 5.1, which is part of Windows. Version 7 has the name pwsh.
+pub fn is_old_powershell() -> bool {
+    Path::new(&shell_path()).file_stem().is_some_and(|s| s.eq_ignore_ascii_case("powershell"))
+}
+
+// The name for the model. PowerShell 5.1 has no `&&`, and Git Bash has no `del`.
+pub fn current_name() -> &'static str {
+    match current() {
+        Kind::PowerShell if is_old_powershell() => "Windows PowerShell 5.1",
+        Kind::Bash if cfg!(windows) => "Git Bash, with Unix commands",
+        k => k.name(),
+    }
+}
+
+// The aliases and functions of this session. The shell writes them when the user types `a`.
+pub fn own_names() -> BTreeSet<String> {
+    lines_of("own").unwrap_or_default()
+}
+
+fn session_file(name: &str) -> Option<PathBuf> {
+    std::env::var_os(crate::SESSION).map(|d| Path::new(&d).join(name))
+}
+
+fn lines_of(name: &str) -> Option<BTreeSet<String>> {
+    let text = std::fs::read_to_string(session_file(name)?).ok()?;
+    Some(text.lines().map(str::to_string).collect())
+}
+
+// PowerShell needs a second for this list, so the recorder makes it when the session starts.
+pub fn powershell_names() -> BTreeSet<String> {
+    lines_of("names").unwrap_or_else(|| list_powershell(session_file("names").as_deref()))
+}
+
+pub fn list_powershell(file: Option<&Path>) -> BTreeSet<String> {
+    let out = ask_powershell("(Get-Command -CommandType Alias,Function,Cmdlet).Name").stdin(Stdio::null()).stderr(Stdio::null()).output();
+    let text = out.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+    if let Some(f) = file.filter(|_| !text.is_empty()) {
+        let new = f.with_extension(std::process::id().to_string());
+        let _ = std::fs::write(&new, &text).and_then(|_| std::fs::rename(&new, f));
+    }
+    text.lines().map(str::to_string).collect()
+}
+
+pub fn ask_powershell(command: &str) -> std::process::Command {
+    let path = Some(shell_path()).filter(|p| Kind::of(p) == Kind::PowerShell);
+    in_shell(path.as_deref().unwrap_or(if cfg!(windows) { "powershell.exe" } else { "pwsh" }), command)
+}
+
+fn in_shell(path: &str, command: &str) -> std::process::Command {
+    let mut c = std::process::Command::new(path);
+    if Kind::of(path) == Kind::PowerShell {
         // Encoded, because PowerShell 5.1 damages double quotes in arguments.
         let text = format!(
             "$ProgressPreference = 'SilentlyContinue'\n{command}\nif (-not $?) {{ if ($LASTEXITCODE) {{ exit $LASTEXITCODE }} else {{ exit 1 }} }}"

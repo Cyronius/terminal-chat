@@ -1,10 +1,12 @@
 mod agent;
 mod ask;
+mod check;
 mod config;
 mod console;
 mod fetch;
 mod find;
 mod keys;
+mod limit;
 mod marks;
 mod mcp;
 mod permit;
@@ -221,9 +223,33 @@ fn question_for(profile: Option<String>, question: String, file: &Path, session:
         return Ok(0);
     }
     let question = if question.is_empty() { EXPLAIN } else { &question };
-    let answer = ask::answer(&name, &cfg.profiles[&name], &context, question)?;
+    let profile = &cfg.profiles[&name];
+    let shell = shells::current();
+    let answer = ask::answer(&name, profile, &context, question, None)?;
+    let mut command = suggest::find(&answer, shell);
+    let wrong = |c: &Option<String>| {
+        let c = c.as_deref()?;
+        ui::status("Checking the command...");
+        let w = check::command(c, shell);
+        ui::end_status();
+        w
+    };
+    if let Some(w) = wrong(&command) {
+        ui::hint(&format!("{}. {name} tries again.", tools::show(&w.what)));
+        command = match ask::answer(&name, profile, &context, question, Some((&answer, &w))) {
+            Ok(second) => suggest::find(&second, shell),
+            Err(e) => {
+                ui::hint(&format!("{e:#}"));
+                None
+            }
+        };
+        if let Some(w) = wrong(&command) {
+            ui::hint(&format!("This is also wrong: {}.", tools::show(&w.what)));
+            command = None;
+        }
+    }
     // The recorder offers this command at the next prompt.
-    if let Some((d, command)) = session.zip(suggest::find(&answer, shells::current())) {
+    if let Some((d, command)) = session.zip(command) {
         std::fs::write(d.join("suggest"), command)?;
     }
     Ok(0)

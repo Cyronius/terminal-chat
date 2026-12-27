@@ -32,6 +32,7 @@ libc = "0.2"
 signal-hook = "0.3"
 
 [dev-dependencies]
+regex = "1"
 tempfile = "3"
 
 [target.'cfg(windows)'.dev-dependencies]
