@@ -90,12 +90,19 @@ At each start, `a` deletes the folders of sessions whose process no longer runs.
 1. Done: ASK-CLEAN.
 2. Done: `a --startup`, with tests, and the question in the wizard.
 3. Done: `ASK-INIT`.
-4. Done: start time. `/etc/profile` of Git Bash takes about 0.75 s and ran two times. The session now loads only the part that a new shell needs.
-5. `packaging/windows/a.iss`. Test install, update during use, and uninstall on this PC.
-6. `packaging/arch/PKGBUILD`. Test the same on mightymouse. You must type the `sudo pacman` commands.
-7. `.github/workflows/release.yml`, with a draft release as the test. The Windows build computer of GitHub may not have Inno Setup, so the workflow installs a fixed version.
-8. A README with the install steps, and a LICENSE file.
-9. Replace the hand-made install on this PC with the real installer.
+4. Partly done: start time. Median of five starts on a busy PC, in turns:
+
+   | Shell | Without `a` | With `a` |
+   |---|---|---|
+   | Git Bash | 1.35 s | 2.83 s |
+   | PowerShell | 0.41 s | 1.18 s |
+
+   The startup files of Git Bash are slow and run in the outer shell and in the session. The session now loads only the part that a new shell needs, which saves 0.28 s. The next step can be that the outer shell gives its functions and aliases to the session. This can save about 0.7 s more, but it can break when a user has special startup files.
+5. Done: `packaging/windows/a.iss`. The GitHub build tests install, update during use, and uninstall on a clean Windows. On this PC, only the install was tested.
+6. Done: `packaging/arch/PKGBUILD`. The GitHub build installs and removes it in a clean Arch container. It also builds on Omarchy, but it is not installed there yet.
+7. Done: `.github/workflows/release.yml`, with a draft release as the test. The draft v0.1.0 has both files and waits for the user.
+8. Done: a README with the install steps, and a LICENSE file.
+9. Done: replace the hand-made install on this PC with the real installer.
 
 ## Decisions from the user
 
