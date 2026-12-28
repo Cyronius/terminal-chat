@@ -18,7 +18,10 @@ jobs:
         shell: bash
         run: test "$GITHUB_REF_NAME" = "v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
       - name: Unit tests
-        run: cargo test --locked
+        shell: bash
+        run: |
+          ls "/c/Program Files/Git/mingw64/share/doc/git-doc/git-log.html" || echo "Git has no help files here"
+          cargo test --locked
       - name: End-to-end checks
         shell: bash
         run: |
@@ -46,7 +49,9 @@ jobs:
     steps:
       - name: Tools
         run: |
-          pacman -Syu --noconfirm --needed git rust python vim zsh which procps-ng namcap
+          # The container has no man pages, and `a` reads them.
+          sed -i '/^NoExtract/d' /etc/pacman.conf
+          pacman -Syu --noconfirm git rust python vim zsh which procps-ng namcap man-db coreutils findutils grep sed gawk tar
           useradd -m builder
       - uses: actions/checkout@v7
       - name: Unit tests and end-to-end checks

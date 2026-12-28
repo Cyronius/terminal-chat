@@ -247,7 +247,8 @@ fn help_text(page: &[&str], program: &Path) -> Option<String> {
     let name = page[0];
     // Another program can have the same name, such as find.exe of Windows.
     let folder = program.parent()?.to_string_lossy().replace('\\', "/").to_lowercase();
-    let real = folder.ends_with("/usr/bin") || folder == "/bin" || (cfg!(windows) && folder.ends_with("/mingw64/bin")) || ["curl", "rg"].contains(&name);
+    // On Arch Linux, /usr/sbin is the same folder as /usr/bin.
+    let real = folder.ends_with("/usr/bin") || ["/bin", "/sbin", "/usr/sbin"].contains(&&*folder) || (cfg!(windows) && folder.ends_with("/mingw64/bin")) || ["curl", "rg"].contains(&name);
     if page.len() > 1 || !HELPFUL.contains(&name) || !real {
         return None;
     }
@@ -424,7 +425,10 @@ mod tests {
         let what = |c: &str| command(c, Kind::Bash).map(|w| w.what);
         assert_eq!(what("du -path .").as_deref(), Some("du has no option -path"));
         assert_eq!(what("ls | sudo-x -a").as_deref(), Some("there is no program sudo-x here, and the shell is bash"));
-        assert_eq!(what("git log --onelin3").as_deref(), Some("git log has no option --onelin3"));
+        // Some installations of git have no help files.
+        if help_text(&["git", "log"], &which::which("git").unwrap()).is_some() {
+            assert_eq!(what("git log --onelin3").as_deref(), Some("git log has no option --onelin3"));
+        }
         for bad in ["echo 'open", "if true; then", "ls && $ git log", "git log # the log</think>$ ls", "du -sh /x/*   (or use 'du -h')"] {
             assert_eq!(what(bad).as_deref(), Some("the last line is not one complete command"), "{bad}");
         }
