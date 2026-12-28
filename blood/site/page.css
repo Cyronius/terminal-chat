@@ -1,0 +1,67 @@
+/* The page, in the colors of SerumUI, 2026-12-28. */
+:root {
+  --bg: #080b0f; --surface: #15191e; --raised: #1d2126; --line: #2b323b;
+  --text: #dee2e7; --muted: #9a9fa6; --faint: #82878e; --red: #e8605b; --ok: #7ccd8e;
+  --mono: "Cascadia Mono", ui-monospace, "SF Mono", Menlo, Consolas, "DejaVu Sans Mono", monospace;
+  --side: clamp(1rem, 4vw, 3.5rem);
+  color-scheme: dark;
+}
+* { box-sizing: border-box; }
+html { scroll-behavior: smooth; -webkit-text-size-adjust: 100%; }
+body { margin: 0; background: var(--bg); color: var(--text); font: 400 1rem/1.65 var(--mono); }
+a { color: var(--text); text-decoration-color: var(--red); text-underline-offset: .25em; }
+a:hover { color: var(--red); }
+:focus-visible { outline: 2px solid var(--red); outline-offset: 3px; }
+b { font-weight: 600; color: var(--red); }
+pre { margin: 0; font: inherit; white-space: pre-wrap; overflow-wrap: anywhere; }
+code { font: inherit; color: var(--text); }
+.hidden, .skip:not(:focus) { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+.skip:focus { position: absolute; z-index: 2; padding: .5rem 1rem; background: var(--raised); }
+
+.top { display: flex; justify-content: space-between; gap: 1rem; padding: 1.25rem var(--side); color: var(--muted); font-size: .875rem; }
+nav a + a { margin-left: 1.5rem; }
+
+.hero { padding: clamp(1rem, 3vw, 2.25rem) var(--side) clamp(1.5rem, 3vw, 2.25rem); }
+h1 { margin: 0; font-weight: 300; font-size: clamp(2.1rem, 8.2vw, 7rem); line-height: 1.05; letter-spacing: -.045em; text-wrap: balance; }
+h1 b { font-weight: 700; }
+.hero p { max-width: 62ch; margin: 1.5rem 0 0; color: var(--muted); text-wrap: pretty; }
+
+.demo { display: grid; grid-template-columns: minmax(0, 1.75fr) minmax(0, 1fr); gap: 1px; margin: 0 var(--side); background: var(--line); border: 1px solid var(--line); border-radius: 10px; overflow: clip; }
+.demo:has(#access:focus-within) { border-color: #6b3a3a; }
+.terminal { position: relative; height: 29rem; background: var(--bg); }
+#surface { position: absolute; inset: 0; overflow: hidden; }
+#surface canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
+#surface input { font: 400 13px var(--mono) !important; padding: 0 !important; outline: none !important; color: var(--text) !important; caret-color: var(--red) !important; }
+#surface input::placeholder { color: var(--faint); opacity: 1; }
+#story { position: absolute; inset: 0; padding: 4rem .875rem 1rem; overflow: auto; background: var(--bg); color: var(--muted); font-size: .8125rem; line-height: 19px; }
+#story i { font-style: normal; color: var(--faint); }
+#story u { text-decoration: none; color: var(--ok); }
+#error { position: absolute; inset: auto .875rem .5rem; margin: 0; color: #fb9890; font-size: .8125rem; }
+.sees { display: flex; flex-direction: column; height: 29rem; background: var(--surface); font-size: .75rem; line-height: 1.5; }
+.sees h3 { margin: 0; padding: 1.1rem 1rem .75rem; font-size: .8125rem; font-weight: 400; }
+#known { flex: 1; padding: 0 1rem 1rem; overflow: auto; color: var(--muted); }
+#known:empty { display: none; }
+#known:not(:empty) + #empty { display: none; }
+#empty { margin: 0; padding: 0 1rem; color: var(--muted); max-width: 40ch; }
+.truth { grid-column: 1 / -1; margin: 0; padding: .875rem 1rem; background: var(--bg); color: var(--muted); font-size: .8125rem; }
+
+.manual { padding: clamp(3rem, 8vw, 7rem) var(--side) 2rem; }
+.manual section { display: grid; grid-template-columns: minmax(7rem, 1fr) minmax(0, 72ch) minmax(0, 1fr); column-gap: 2rem; padding-bottom: 2.75rem; scroll-margin-top: 2rem; }
+.manual h2 { margin: 0; font-size: 1rem; font-weight: 600; text-transform: uppercase; }
+.manual p { margin: 0 0 1rem; text-wrap: pretty; }
+.manual i { color: var(--muted); font-style: normal; text-decoration: underline; text-decoration-color: var(--line); text-underline-offset: .25em; }
+.manual dl { margin: 0; }
+.manual dt { margin-top: 1rem; }
+.manual dd { margin: 0 0 0 4ch; color: var(--muted); }
+.manual dd pre { color: var(--text); }
+.get { display: inline-block; padding: .6rem 1.1rem; border-radius: 6px; background: #b93a36; color: #fff; text-decoration: none; }
+.get:hover { background: #a3302c; color: #fff; }
+footer { border-top: 1px solid var(--line); }
+
+@media (max-width: 56rem) {
+  .demo { grid-template-columns: minmax(0, 1fr); margin-inline: 0; border-inline: 0; border-radius: 0; }
+  .terminal { height: 30rem; }
+  .sees { height: 15rem; }
+  .manual section { grid-template-columns: minmax(0, 1fr); row-gap: .5rem; }
+}
+@media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto; } }

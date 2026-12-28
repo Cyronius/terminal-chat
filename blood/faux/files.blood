@@ -1,0 +1,143 @@
+// The files of the faux Unix, all in memory, 2026-12-28.
+namespace faux
+
+pub const HOME: str = "/home/you"
+
+// `size` can be larger than the text, for a video that nobody downloads.
+pub struct Node { pub dir: bool, pub text: str = "", pub size: u64 = 0 }
+
+pub struct Files { priv nodes: Map<str, Node> = Map.new<str, Node>() }
+
+pub fn Files.make_dir(mut f: Files, path: str) {
+    let at = ""
+    for part in path.split("/") {
+        if part.is_empty() { continue }
+        at.push("/")
+        at.push(part)
+        if !f.exists(at) { f.nodes.insert(at.clone(), Node { dir: true }) }
+    }
+}
+
+pub fn Files.write(mut f: Files, path: str, text: str) {
+    f.nodes.insert(path.clone(), Node { dir: false, text: text.clone(), size: text.len() })
+}
+
+pub fn Files.write_big(mut f: Files, path: str, size: u64) {
+    f.nodes.insert(path.clone(), Node { dir: false, size })
+}
+
+pub fn Files.exists(f: Files, path: str) -> bool { path == "/" || f.nodes.contains(path) }
+
+pub fn Files.is_dir(f: Files, path: str) -> bool {
+    if path == "/" { return true }
+    match f.nodes.get_view(path) { .Some(n) => n.dir, .None => false }
+}
+
+pub fn Files.read(f: Files, path: str) -> Option<str> {
+    match f.nodes.get_view(path) { .Some(n) => if n.dir { .None } else { .Some(n.text.clone()) }, .None => .None }
+}
+
+pub fn Files.node(f: Files, path: str) -> Option<Node> { f.nodes.get_cloned(path) }
+
+// All paths below a folder, sorted.
+pub fn Files.below(f: Files, dir: str) -> Vec<str> {
+    let start = if dir == "/" { "/" } else { "${dir}/" }
+    let out: Vec<str> = []
+    for k in f.nodes.keys_view() {
+        if k.starts_with(start) { out.push(k.clone()) }
+    }
+    out.sort()
+    out
+}
+
+pub fn Files.names(f: Files, dir: str) -> Vec<str> {
+    let start = if dir == "/" { 1u64 } else { dir.len() + 1 }
+    let out: Vec<str> = []
+    for p in f.below(dir) {
+        let name = p[start..p.len()].clone()
+        if !name.contains("/") { out.push(move name) }
+    }
+    out
+}
+
+// With everything in it, in blocks of 4096 bytes as `du` counts.
+pub fn Files.weight(f: Files, path: str) -> u64 {
+    let sum = blocks(f, path)
+    for p in f.below(path) { sum += blocks(f, p) }
+    sum
+}
+
+fn blocks(f: Files, path: str) -> u64 {
+    let .Some(n) = f.nodes.get_view(path) else { return 4096 }
+    if n.dir { 4096 } else { (n.size + 4095) / 4096 * 4096 }
+}
+
+pub fn Files.remove(mut f: Files, path: str) {
+    for p in f.below(path) { let _ = f.nodes.shift_remove(p) }
+    let _ = f.nodes.shift_remove(path)
+}
+
+pub fn Files.duplicate(mut f: Files, from: str, to: str) {
+    let all = f.below(from)
+    all.push(from.clone())
+    for p in all {
+        if f.nodes.get_cloned(p) is .Some(n) {
+            f.nodes.insert("${to}${p[from.len()..p.len()]}", move n)
+        }
+    }
+}
+
+pub fn parent(path: str) -> str {
+    let at = path.rfind("/") catch { _ => 0u64 }
+    if at == 0 { "/" } else { path[0..at].clone() }
+}
+
+pub fn base(path: str) -> str {
+    let at = path.rfind("/") catch { _ => return path.clone() }
+    path[(at + 1)..path.len()].clone()
+}
+
+pub fn resolve(cwd: str, path: str) -> str {
+    let parts: Vec<str> = []
+    let whole = if path.starts_with("/") { path.clone() } else { "${cwd}/${path}" }
+    for p in whole.split("/") {
+        if p == ".." { let _ = parts.try_pop() } else if !p.is_empty() && p != "." { parts.push(p.clone()) }
+    }
+    "/${std.text.join(parts, "/")}"
+}
+
+// `*` and `?` in one name. By characters, because a visitor can type any of them.
+pub fn matches(pattern: str, name: str) -> bool { fits(letters(pattern), 0, letters(name), 0) }
+
+pub fn letters(s: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for c in s.chars() {
+        let n: u32 = c
+        out.push(n)
+    }
+    out
+}
+
+fn fits(p: Vec<u32>, i: u64, n: Vec<u32>, j: u64) -> bool {
+    if i == p.len() { return j == n.len() }
+    if p[i] == 42 {
+        for k in j..=n.len() {
+            if fits(p, i + 1, n, k) { return true }
+        }
+        return false
+    }
+    j < n.len() && (p[i] == 63 || p[i] == n[j]) && fits(p, i + 1, n, j + 1)
+}
+
+// As `du -h` and `ls -h` write it.
+pub fn human(bytes: u64) -> str {
+    if bytes < 1024 { return "${bytes}" }
+    let units = ["K", "M", "G", "T"]
+    let unit: u64 = 0
+    let size = bytes * 10 / 1024 + (if bytes * 10 % 1024 > 0 { 1u64 } else { 0u64 })
+    while size >= 10240 && unit < 3 {
+        size = (size + 1023) / 1024
+        unit += 1
+    }
+    if size < 100 { "${size / 10}.${size % 10}${units[unit]}" } else { "${(size + 9) / 10}${units[unit]}" }
+}

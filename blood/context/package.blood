@@ -1,0 +1,8 @@
+Package {
+    name: "context"
+    entry: "context.main"
+    deps: [
+        Dep { name: "core", source: .Path { path: "../core" } }
+        Dep { name: "faux", source: .Path { path: "../faux" } }
+    ]
+}

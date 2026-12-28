@@ -1,0 +1,67 @@
+// The same cases as the tests in src/timeline.rs, 2026-12-28.
+namespace core
+
+fn entry(cmd: str, output: str) -> Entry { Entry { cmd: cmd.clone(), exit: .Some(0), output: output.clone() } }
+
+// Traces: ASK-CLEAR
+test "clear forgets earlier commands" {
+    for c in ["clear", "cls", " Clear-Host "] {
+        let t = Timeline.new()
+        t.add(entry("cmd1", "one"))
+        t.add(entry(c, ""))
+        t.add(entry("cmd2", "two"))
+        assert t.render() == "$$ cmd2\ntwo\n[exit code 0]\n\n"
+    }
+}
+
+// Traces: ASK-LIMIT
+test "long output keeps its start and end" {
+    let t = Timeline.new()
+    let x = std.text.repeat("x", 5000)
+    let e = std.text.repeat("é", 5000)
+    t.add(entry("build", "START${x}é${e}END"))
+    let s = t.render()
+    assert s.contains("START") && s.contains("END") && s.contains("characters removed")
+    assert s.len() < MAX_OUTPUT + 200
+}
+
+// Traces: ASK-LIMIT
+test "the oldest outputs go first" {
+    let t = Timeline.new()
+    let x = std.text.repeat("x", 1500)
+    for i in 0..20u64 { t.add(entry("cmd${i}", x)) }
+    let s = t.render()
+    assert s.contains("$$ cmd0\n[output #1 removed: 1 lines]\n[exit code 0]")
+    assert s.contains("$$ cmd19\n${x}")
+    assert s.len() < MAX_TOTAL + 1500
+}
+
+// Traces: ASK-COMPACT
+test "progress and repeats go before errors" {
+    let progress = ""
+    for i in 0..400u64 { progress.push("Downloaded ${i} of 400 [${std.text.repeat("=", i / 10)}>]\n") }
+    assert condense("a\nb", 10) == "a\nb"
+    let s = condense("start\n${progress}done", 3000)
+    assert s.starts_with("start\nDownloaded 0 of 400 [>]\n[... 398 similar lines ...]\n")
+    assert s.ends_with("done")
+    let long = ""
+    for i in 0..400u64 {
+        if i == 200 { long.push("error[E0502]: cannot borrow\n") } else {
+            long.push_byte((97 + i % 26).to_u8())
+            long.push(std.text.repeat(" word", 8))
+            long.push("\n")
+        }
+    }
+    let s = condense(long, 3000)
+    assert s.contains("except these errors") && s.contains("error[E0502]: cannot borrow") && s.len() < 3200
+    assert condense(std.text.repeat("é", 9000), 1000).len() < 1100
+}
+
+// Traces: ASK-COMPACT
+test "a later run replaces an earlier one" {
+    let t = Timeline.new()
+    t.add(entry("cargo test", "1\n2\n3\n4"))
+    t.add(entry("cargo test ", "1\n2\n3\n4\nok"))
+    let s = t.render()
+    assert s.contains("[output #1 removed, because the same command ran again later]") && s.contains("4\nok\n")
+}

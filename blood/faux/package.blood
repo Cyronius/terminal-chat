@@ -1,0 +1,5 @@
+Package {
+    name: "faux"
+    caps: []
+    deps: [Dep { name: "core", source: .Path { path: "../core" } }]
+}

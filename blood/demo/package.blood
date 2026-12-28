@@ -1,0 +1,12 @@
+Package {
+    name: "demo"
+    deps: [
+        Dep { name: "core", source: .Path { path: "../core" } }
+        Dep { name: "faux", source: .Path { path: "../faux" } }
+        // Not in this repo: SerumUI has no license file yet. site/build.sh copies it.
+        Dep { name: "serumui", source: .Path { path: "../vendor/serumui" } }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.web", source: .Blood }
+    ]
+    ffi: Ffi { symbols: ["open_surface", "close_surface", "step_surface", "edit_surface", "read_surface_*", "read_demo_*", "set_demo_room"] }
+}

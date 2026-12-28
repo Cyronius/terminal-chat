@@ -1,0 +1,20 @@
+// The cases from src/suggest.rs that this part covers, 2026-12-28.
+namespace core
+
+fn is_none(a: str) -> bool { suggested(a).is_none() }
+
+// Traces: ASK-SUGGEST
+test "finds the one command" {
+    assert suggested("The branch is new.\n$$ git push -u origin x") == .Some("git push -u origin x")
+    assert suggested("Use this:\n```bash\nls -la | wc -l\n```\nIt counts.") == .Some("ls -la | wc -l")
+    assert suggested("`find . -name '*.tmp' -delete`") == .Some("find . -name '*.tmp' -delete")
+    assert suggested("$$ netstat -ano\nThen:\n$$ taskkill /PID <pid>\nThe best:\n$$ netstat -ano") == .Some("netstat -ano")
+    assert suggested("`$$ ls`") == .Some("ls") && suggested("x\nPS> Get-Item 'a b'") == .Some("Get-Item 'a b'")
+    assert suggested("$$ sort < a.txt > b.txt") == .Some("sort < a.txt > b.txt")
+}
+
+// Traces: ASK-SUGGEST
+test "finds nothing when it is not clear" {
+    assert is_none("Use `ls` or `pwd` here") && is_none("`ls`\n`pwd`") && is_none("$$ ls\n$$ pwd") && is_none("$$ git checkout <branch>")
+    assert is_none("$$ ") && is_none("costs $$ 5 now") && is_none("```\na\nb\n```") && is_none("```\nls\n```\n```\npwd\n```") && is_none("")
+}

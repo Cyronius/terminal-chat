@@ -1,3 +1,6 @@
 .claude/plans/
 target/
 THIRD-PARTY-LICENSES.txt
+.blood/
+blood/vendor/
+blood/site/dist/

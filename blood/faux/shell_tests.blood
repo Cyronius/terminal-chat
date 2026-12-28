@@ -1,0 +1,63 @@
+namespace faux
+
+fn both(mut s: Shell, line: str) -> str {
+    let o = s.run(line)
+    "${o.text}${o.errors}"
+}
+
+// Traces: ASK-DEMO
+test "the broken script" {
+    let s = Shell.open(.Script)
+    let o = s.run("python report.py")
+    assert o.code == 1 && o.errors.contains("FileNotFoundError") && o.errors.contains("line 4")
+    assert both(mut s, "ls") == "README.md  data/  report.py\n"
+    assert both(mut s, "find . -name 'sales*'") == "./data/sales.csv\n"
+    assert both(mut s, "python report.py data/sales.csv") == "Orders: 3\nTotal:  475\n"
+    assert both(mut s, "cp data/sales.csv . && python report.py") == "Orders: 3\nTotal:  475\n"
+    assert both(mut s, "rm sales.csv; cd data && python ../report.py; pwd") == "Orders: 3\nTotal:  475\n/home/you/shop/data\n"
+}
+
+// Traces: ASK-DEMO
+test "the full disk" {
+    let s = Shell.open(.Disk)
+    assert both(mut s, "df -h").contains("100% /")
+    assert both(mut s, "echo x > new.txt") == "sh: write error: No space left on device\n"
+    assert both(mut s, "du -sh * | sort -rh | head -n 2") == "17G\tshop\n6.1G\tdownloads\n"
+    assert both(mut s, "du -ah ~ | sort -rh | head -3").contains("shop/debug.log")
+    assert both(mut s, "find ~ -type f -size +5G") == "/home/you/downloads/ubuntu-26.04-desktop.iso\n/home/you/shop/debug.log\n"
+    assert both(mut s, "rm downloads/*.iso; ls downloads") == "invoice.pdf\n"
+    assert !both(mut s, "df -h /").contains("100%") && both(mut s, "echo x > new.txt; cat new.txt") == "x\n"
+}
+
+// Traces: ASK-DEMO
+test "the refused push" {
+    let s = Shell.open(.Push)
+    assert both(mut s, "git push").contains("[rejected]")
+    assert both(mut s, "git pull").contains("divergent")
+    assert both(mut s, "git pull --rebase origin main && git push").contains("4e77d21..9c1f0ab  main -> main")
+    assert both(mut s, "git status").contains("up to date")
+}
+
+// Traces: ASK-DEMO
+test "quotes, pipes and files" {
+    let s = Shell.open(.Script)
+    assert both(mut s, "echo \"a  b\" 'c;d' e\\ f") == "a  b c;d e f\n"
+    assert both(mut s, "echo one > x; echo two >> x; cat x | wc -l") == "2\n"
+    assert both(mut s, "grep -rn lamp .") == "./data/sales.csv:2:2026-03-02,lamp,40\n" || both(mut s, "grep -rn lamp .") == "data/sales.csv:2:2026-03-02,lamp,40\n"
+    assert both(mut s, "sudo reboot") == "sh: sudo: command not found\n" && s.code == 127
+    assert both(mut s, "echo $$?") == "127\n" && both(mut s, "false || echo no") == "no\nsh: false: command not found\n"
+    assert both(mut s, "ls nowhere 2>/dev/null") == "" && both(mut s, "echo 'x") == "sh: a quote is not closed\n"
+    assert both(mut s, "tail -n +2 data/sales.csv").len() > 0
+}
+
+// Traces: ASK-DEMO
+// Nothing that a visitor types may stop the page.
+test "strange input" {
+    for l in ["", "   ", "|", "| |", ">", "a >", "< x", "é ü 日本 *é?", "cat é*", "rm -rf /", "rm -rf ~", "cd ..; cd ..; cd ..; ls; du -sh", "mv . x", "cp -r . data", "cp -r ~ ~/x", "head -99999999999999999999 x", "sort -h data/sales.csv", "find -size", "find . -size +999999999999999G", "ls -l -a -h /", "echo a;;echo b", "&& x", "grep", "grep -r", "$$", "~x", "~/é", "\\", "'", "\"\\", "cd -", "wc é", "du -d", "tail -n", "git push --é", "python é", "touch a/b/c", "mkdir -p é/ü/日"] {
+        for scene in [Scene.Script, Scene.Disk, Scene.Push] {
+            let s = Shell.open(scene)
+            let _ = s.run(l)
+            assert s.files.is_dir(s.cwd) && s.files.exists(HOME)
+        }
+    }
+}
