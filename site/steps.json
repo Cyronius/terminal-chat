@@ -1,0 +1,43 @@
+[
+  {
+    "keys": "clear\r",
+    "until": "\\$ $",
+    "name": "start"
+  },
+  {
+    "keys": "python3 -m http.server 8000\r",
+    "until": "in use.*\\$ $",
+    "rest": 1
+  },
+  {
+    "keys": "a who has that port\r",
+    "until": "(ss|lsof|fuser|netstat) .*~/shop \\$ .*\\S",
+    "limit": 50,
+    "rest": 1.2,
+    "name": "ask"
+  },
+  {
+    "keys": "\t\r",
+    "until": "pid.*\\$ $|8000.*\\$ $",
+    "rest": 1.2,
+    "name": "tab"
+  },
+  {
+    "keys": "a ok stop it\r",
+    "until": "kill.*~/shop \\$ .*\\S",
+    "limit": 50,
+    "rest": 1.2,
+    "name": "ask"
+  },
+  {
+    "keys": "\t\r",
+    "until": "\\$ $",
+    "rest": 0.5,
+    "name": "tab"
+  },
+  {
+    "keys": "python3 -m http.server 8000\r",
+    "until": "Serving",
+    "rest": 2.5
+  }
+]
