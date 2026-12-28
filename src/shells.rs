@@ -1,3 +1,4 @@
+use crate::console;
 use anyhow::Result;
 use base64::Engine;
 use portable_pty::CommandBuilder;
@@ -15,7 +16,10 @@ pub enum Kind {
 
 const BASH_RC: &str = r#"
 if [ -n "$MSYSTEM" ]; then
-  [ -f /etc/profile ] && . /etc/profile
+  # The slow half of /etc/profile only sets variables, and the outer shell already has them.
+  if [ -n "$ORIGINAL_PATH" ] && [ -d /etc/profile.d ]; then
+    for __a_f in /etc/profile.d/*.sh /etc/bash.bashrc; do [ -f "$__a_f" ] && . "$__a_f"; done; unset __a_f
+  elif [ -f /etc/profile ]; then . /etc/profile; fi
   if [ -f ~/.bash_profile ]; then . ~/.bash_profile; elif [ -f ~/.bashrc ]; then . ~/.bashrc; fi
 else
   [ -f /etc/bash.bashrc ] && . /etc/bash.bashrc
@@ -113,16 +117,44 @@ impl Kind {
     }
 }
 
-// The shell of this session, or the usual one when there is no session.
+// Git can be in another folder, and inside Git Bash the PATH knows where.
+pub fn git_bash() -> String {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let found = std::env::split_paths(&path).filter(|d| d.ends_with("usr/bin")).find_map(|d| {
+        let bash = d.parent()?.parent()?.join("bin").join("bash.exe");
+        bash.is_file().then(|| bash.to_string_lossy().into_owned())
+    });
+    let git = || {
+        let bash = which::which("git").ok()?.parent()?.parent()?.join("bin").join("bash.exe");
+        bash.is_file().then(|| bash.to_string_lossy().into_owned())
+    };
+    found.or_else(git).unwrap_or(r"C:\Program Files\Git\bin\bash.exe".into())
+}
+
+// The shell of this session, or the one that started this program.
 fn shell_path() -> String {
     if let Ok(p) = std::env::var("A_SHELL_PATH") {
         return p;
     }
-    let git_bash = std::env::var_os("MSYSTEM").is_some();
-    match (cfg!(windows), git_bash) {
-        (true, true) => r"C:\Program Files\Git\bin\bash.exe".into(),
-        (true, false) => "powershell.exe".into(),
-        _ => std::env::var("SHELL").unwrap_or("/bin/sh".into()),
+    let parents = console::parents();
+    if cfg!(windows) {
+        // PowerShell inherits MSYSTEM when it starts from Git Bash, so the parent program decides first.
+        let shell = parents.into_iter().map(|p| p.1).find(|p| ["bash.exe", "powershell.exe", "pwsh.exe"].contains(&p.as_str()));
+        let in_git_bash = std::env::var_os("MSYSTEM").is_some();
+        return match shell {
+            Some(p) if p != "bash.exe" => p,
+            _ if in_git_bash => git_bash(),
+            _ => "powershell.exe".into(),
+        };
+    }
+    // Only the nearest one, because a desktop can start from a login shell that the user does not use.
+    let shell = parents.into_iter().next().map(|p| p.1).filter(|p| ["bash", "zsh", "fish"].contains(&p.as_str()));
+    let usual = std::env::var("SHELL").unwrap_or("/bin/sh".into());
+    match shell {
+        Some(name) if Path::new(&usual).file_name().is_none_or(|u| u != name.as_str()) => {
+            which::which(&name).map_or(usual, |p| p.to_string_lossy().into_owned())
+        }
+        _ => usual,
     }
 }
 
@@ -182,7 +214,7 @@ pub fn ask_powershell(command: &str) -> std::process::Command {
     in_shell(path.as_deref().unwrap_or(if cfg!(windows) { "powershell.exe" } else { "pwsh" }), command)
 }
 
-fn in_shell(path: &str, command: &str) -> std::process::Command {
+pub fn in_shell(path: &str, command: &str) -> std::process::Command {
     let mut c = std::process::Command::new(path);
     if Kind::of(path) == Kind::PowerShell {
         // Encoded, because PowerShell 5.1 damages double quotes in arguments.

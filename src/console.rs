@@ -10,6 +10,43 @@ mod unix {
     use crossterm::terminal;
     use std::io::{IsTerminal, Read, Write};
 
+    #[cfg(target_os = "linux")]
+    fn process(id: u32) -> Option<(u32, String)> {
+        let stat = std::fs::read_to_string(format!("/proc/{id}/stat")).ok()?;
+        // The name is in brackets and can have spaces and brackets itself.
+        let (start, rest) = stat.rsplit_once(')')?;
+        let name = start.split_once('(')?.1;
+        Some((rest.split_whitespace().nth(1)?.parse().ok()?, name.to_string()))
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn process(id: u32) -> Option<(u32, String)> {
+        let out = std::process::Command::new("ps").args(["-o", "ppid=,comm=", "-p", &id.to_string()]).output().ok()?;
+        let line = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let (parent, name) = line.split_once(char::is_whitespace)?;
+        Some((parent.parse().ok()?, name.trim().rsplit('/').next()?.trim_start_matches('-').to_string()))
+    }
+
+    // The programs that started this one, nearest first.
+    pub fn parents() -> Vec<(u32, String)> {
+        let mut found = vec![];
+        let mut next = std::os::unix::process::parent_id();
+        while let Some((parent, name)) = process(next).filter(|_| next > 0 && found.len() < 32) {
+            found.push((next, name));
+            next = parent;
+        }
+        found
+    }
+
+    pub fn is_running(id: u32) -> bool {
+        // An error other than "no such process" means that it belongs to somebody else.
+        unsafe { libc::kill(id as i32, 0) == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH) }
+    }
+
+    pub fn same_terminal(shell: u32) -> bool {
+        unsafe { libc::getsid(0) == shell as i32 }
+    }
+
     pub fn delete_on_close(dir: &std::path::Path) {
         use signal_hook::consts::{SIGHUP, SIGTERM};
         let dir = dir.to_path_buf();
@@ -80,6 +117,54 @@ mod windows {
             }
         }
         0
+    }
+
+    // Each process with its parent and program name.
+    fn processes() -> std::collections::HashMap<u32, (u32, String)> {
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::System::Diagnostics::ToolHelp::*;
+        let mut all = std::collections::HashMap::new();
+        unsafe {
+            let list = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            if list == INVALID_HANDLE_VALUE {
+                return all;
+            }
+            let mut e: PROCESSENTRY32W = std::mem::zeroed();
+            e.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+            let mut more = Process32FirstW(list, &mut e);
+            while more != 0 {
+                let end = e.szExeFile.iter().position(|c| *c == 0).unwrap_or(0);
+                all.insert(e.th32ProcessID, (e.th32ParentProcessID, String::from_utf16_lossy(&e.szExeFile[..end]).to_lowercase()));
+                more = Process32NextW(list, &mut e);
+            }
+            CloseHandle(list);
+        }
+        all
+    }
+
+    // The programs that started this one, nearest first.
+    pub fn parents() -> Vec<(u32, String)> {
+        let all = processes();
+        let mut found = vec![];
+        let mut next = all.get(&std::process::id()).map(|p| p.0);
+        // Windows uses process numbers again, so a chain can have a loop.
+        while let Some((id, (parent, name))) = next.and_then(|id| all.get_key_value(&id)).filter(|_| found.len() < 32) {
+            found.push((*id, name.clone()));
+            next = Some(*parent);
+        }
+        found
+    }
+
+    pub fn is_running(id: u32) -> bool {
+        let all = processes();
+        // An empty list is an error, not an empty computer.
+        all.is_empty() || all.contains_key(&id)
+    }
+
+    pub fn same_terminal(shell: u32) -> bool {
+        let mut ids = [0u32; 256];
+        let n = unsafe { GetConsoleProcessList(ids.as_mut_ptr(), ids.len() as u32) } as usize;
+        ids[..n.min(ids.len())].contains(&shell)
     }
 
     pub fn delete_on_close(dir: &std::path::Path) {

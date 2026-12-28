@@ -304,7 +304,7 @@ The cost is that every keystroke goes through our code. A bug or delay affects t
 a --init && exit
 ```
 ```powershell
-a --init; if ($?) { exit }
+a --init; if ($?) { [Environment]::Exit(0) }   # `exit` in a profile does not close PowerShell
 ```
 
 **Existing recorder.** [backscroll](https://github.com/soren-achebe/backscroll) records in a similar way and has the MIT license. Use it only as a reference. It is written in Go, its recorder is not available as a library, and it has 7 GitHub stars. The `portable-pty` crate covers the Windows and Linux differences. Atuin also has a PTY proxy in its Rust project.

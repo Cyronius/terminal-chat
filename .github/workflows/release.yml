@@ -1,0 +1,97 @@
+name: build
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - name: The tag must be the version
+        if: github.ref_type == 'tag'
+        shell: bash
+        run: test "$GITHUB_REF_NAME" = "v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+      - name: Unit tests
+        run: cargo test --locked
+      - name: End-to-end checks
+        shell: bash
+        run: |
+          cargo build --locked --bins --examples
+          bash packaging/checks.sh startup wizard wizard2 powershell bash suggest-powershell suggest-bash agent-powershell agent-bash
+      - name: Installer
+        shell: bash
+        run: |
+          cargo build --locked --release
+          python packaging/licenses.py THIRD-PARTY-LICENSES.txt x86_64-pc-windows-msvc
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          MSYS2_ARG_CONV_EXCL='*' "/c/Program Files (x86)/Inno Setup 6/ISCC.exe" "/DVersion=$version" "/DExe=$(cygpath -w "$PWD/target/release/a.exe")" packaging/windows/a.iss
+      - name: Install, update and uninstall
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File packaging/windows/check.ps1
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows
+          path: packaging/windows/a-setup-*.exe
+          if-no-files-found: error
+
+  arch:
+    runs-on: ubuntu-latest
+    container: archlinux:base-devel
+    timeout-minutes: 45
+    steps:
+      - name: Tools
+        run: |
+          pacman -Syu --noconfirm --needed git rust python vim zsh which procps-ng namcap
+          useradd -m builder
+      - uses: actions/checkout@v7
+      - name: Unit tests and end-to-end checks
+        run: |
+          chown -R builder .
+          runuser -u builder -- env SHELL=/bin/bash bash -ec '
+            cargo test --locked
+            cargo build --locked --bins --examples
+            bash packaging/checks.sh startup wizard wizard2 bash zsh suggest-bash agent-bash'
+      - name: Package
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          grep -qx "pkgver=$version" packaging/arch/PKGBUILD
+          runuser -u builder -- bash -ec "
+            git archive --prefix=terminal-chat-$version/ -o packaging/arch/terminal-chat-$version.tar.gz HEAD
+            cd packaging/arch
+            makepkg --noconfirm
+            namcap a-terminal-*.pkg.tar.zst"
+      - name: Install and remove
+        run: |
+          pacman -U --noconfirm packaging/arch/a-terminal-*.pkg.tar.zst
+          runuser -u builder -- a --version
+          pacman -R --noconfirm a-terminal
+          test ! -e /usr/bin/a
+      - uses: actions/upload-artifact@v7
+        with:
+          name: arch
+          path: packaging/arch/a-terminal-*.pkg.tar.zst
+          if-no-files-found: error
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: [windows, arch]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: files
+          merge-multiple: true
+      - name: Draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd files
+          sha256sum * > SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --draft --title "a ${GITHUB_REF_NAME#v}" --generate-notes *

@@ -55,6 +55,13 @@ impl Term {
         Term { win32: false, screen: vt100::Parser::new(40, 120, 0), rx, tx: w, child, master: pair.master }
     }
 
+    fn closes(&mut self) -> bool {
+        (0..80).any(|_| {
+            self.pump(Duration::from_millis(100));
+            self.child.try_wait().ok().flatten().is_some()
+        })
+    }
+
     fn pump(&mut self, wait: Duration) -> bool {
         let Ok(b) = self.rx.recv_timeout(wait) else { return false };
         self.screen.process(&b);
@@ -384,6 +391,11 @@ fn main() {
         println!("{} passed, {} failed", r.0, r.1);
         return;
     }
+    if which == "startup" {
+        startup(a, &mut r);
+        println!("{} passed, {} failed", r.0, r.1);
+        return;
+    }
     if which.starts_with("wizard") {
         wizard(a, &mut r, which == "wizard");
         println!("{} passed, {} failed", r.0, r.1);
@@ -639,6 +651,61 @@ fn delays(a: &str) {
     }
 }
 
+// Traces: ASK-STARTUP, ASK-INIT
+fn startup(a: &str, r: &mut Report) {
+    println!("Start with each window");
+    let d = tempfile::tempdir().unwrap();
+    let home = d.path().join("home");
+    let foreign = d.path().join(format!("a-session-{}", std::process::id() + 1));
+    for p in [&home, &foreign] {
+        std::fs::create_dir_all(p).unwrap();
+    }
+    let s = |p: &std::path::Path| p.to_str().unwrap().to_string();
+    let (h, cfg, profile, other) = (s(&home), s(&d.path().join("cfg")), s(&home.join("ps/profile.ps1")), s(&foreign));
+    let env = [("HOME", h.as_str()), ("USERPROFILE", h.as_str()), ("A_CONFIG_DIR", cfg.as_str()), ("A_POWERSHELL_PROFILE", profile.as_str())];
+    let rc = home.join(".bashrc");
+    std::fs::write(&rc, "PS1='$ '\nalias kept=true\n").unwrap();
+    std::fs::write(home.join(".zshrc"), "PS1='$ '\nunsetopt beep\n").unwrap();
+
+    let mut t = Term::start(&[a, "--startup", "on"], &env);
+    let ok = t.sees("starts with each new window of");
+    t.settle(500);
+    r.check("--startup on changes the files", ok && std::fs::read_to_string(&rc).unwrap().contains("--init && exit"), &t);
+    if cfg!(windows) {
+        let text = std::fs::read_to_string(&profile).unwrap_or_default();
+        r.check("PowerShell gets its lines too", text.contains("--init") || t.text().contains("does not run startup files"), &t);
+    }
+
+    let windows: &[&[&str]] = if cfg!(windows) { &[&[BASH, "--login", "-i"]] } else { &[&["bash"], &["zsh"]] };
+    for cmd in windows {
+        let name = std::path::Path::new(cmd[0]).file_stem().unwrap().to_string_lossy().into_owned();
+        // As in an editor that was opened from a session.
+        for (what, session) in [("a new window", None), ("a window of a program from another session", Some(("A_SESSION", other.as_str())))] {
+            let env: Vec<_> = env.iter().copied().chain(session).chain([("SHELL", "/bin/other")].into_iter().filter(|_| cfg!(unix))).collect();
+            let mut t = Term::start(cmd, &env);
+            t.sees("$ ");
+            t.settle(2500);
+            t.type_("echo in=${A_SESSION##*a-session-}, ${A_SHELL_PATH##*/}, $A_DEPTH.\r");
+            let ok = t.until(8, |t| t.text().contains(&format!("{name}{}, 1.", if cfg!(windows) { ".exe" } else { "" })));
+            r.check(&format!("{name}: {what} has its own session"), ok && !t.text().contains(&format!("in={},", std::process::id() + 1)), &t);
+            t.type_("exit\r");
+            let gone = t.closes();
+            r.check(&format!("{name}: one exit closes it"), gone, &t);
+            let _ = t.child.kill();
+        }
+        let mut t = Term::start(&[cmd[0], "-ic", "echo ran=${A_SESSION:-alone}"], &env);
+        let ok = t.sees("ran=alone") && t.closes();
+        r.check(&format!("{name}: a single command starts no session"), ok, &t);
+        let _ = t.child.kill();
+    }
+
+    let mut t = Term::start(&[a, "--startup", "off"], &env);
+    let ok = t.sees("does not start by itself now");
+    t.settle(300);
+    let same = std::fs::read_to_string(&rc).unwrap() == "PS1='$ '\nalias kept=true\n";
+    r.check("--startup off restores the files", ok && same && !home.join(".bash_profile").exists() && !home.join("ps/profile.ps1").exists(), &t);
+}
+
 fn wizard(a: &str, r: &mut Report, first: bool) {
     let fake = Fake::start();
     let d = tempfile::tempdir().unwrap();
@@ -652,12 +719,18 @@ fn wizard(a: &str, r: &mut Report, first: bool) {
     let s = |p: &std::path::Path| p.to_str().unwrap().to_string();
     let (c, h, dd) = (s(&cfg), s(&home), s(&data));
     let mut env = vec![("A_CONFIG_DIR", c.as_str()), ("A_DATA_DIR", dd.as_str()), ("HF_ENDPOINT", fake.base.as_str())];
-    if cfg!(unix) {
+    let profile = s(&home.join("profile.ps1"));
+    env.push(("A_POWERSHELL_PROFILE", profile.as_str()));
+    if cfg!(unix) || first {
         std::fs::write(home.join(".bashrc"), "PS1='$ '\n").unwrap();
-        env.push((HOME, h.as_str()));
+        env.extend([("HOME", h.as_str()), ("USERPROFILE", h.as_str())]);
     }
     let file = cfg.join("config.toml");
     let saved = || std::fs::read_to_string(&file).unwrap_or_default();
+    if !first {
+        std::fs::create_dir_all(&cfg).unwrap();
+        std::fs::write(&file, "startup = false\n[profiles]\n").unwrap();
+    }
 
     if first {
     println!("Wizard, from a question");
@@ -693,7 +766,15 @@ fn wizard(a: &str, r: &mut Report, first: bool) {
     r.check("the server's chat models are listed", ok && !t.text().contains("text-embedding-x"), &t);
     r.check("the key is not on the screen", !t.text().contains("good"), &t);
     t.type_("two\r");
+    let ok = t.sees("with each new terminal window?");
+    t.settle(300);
+    r.check("it asks once if `a` starts with each window", ok, &t);
+    t.keys("\x1b[B");
+    t.settle(200);
+    t.keys("\r");
     let ok = t.sees("fake-two: The answer is forty-two.");
+    let rc = std::fs::read_to_string(home.join(".bashrc")).unwrap();
+    r.check("the answer No is saved and changes no file", saved().contains("startup = false") && rc == "PS1='$ '\n", &t);
     r.check("the original question is answered", ok && fake.question() == "why is the sky blue", &t);
     r.check("the profile is saved as last", saved().contains("last = \"fake-two\""), &t);
     t.settle(700);

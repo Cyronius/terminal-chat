@@ -1,0 +1,7 @@
+post_install() {
+  echo 'Run `a` in a terminal to start. `a --startup on` starts it with each new window.'
+}
+
+post_remove() {
+  echo 'Each user can delete ~/.config/a and ~/.local/share/a, and the lines between "# >>> a >>>" and "# <<< a <<<" in the shell startup file.'
+}

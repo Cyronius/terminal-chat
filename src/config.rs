@@ -24,6 +24,9 @@ pub struct Config {
     pub projects: BTreeMap<String, Vec<String>>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub mcp: crate::mcp::Servers,
+    // The answer to "start with each window". Without an answer, the wizard asks.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub startup: Option<bool>,
     pub profiles: BTreeMap<String, Profile>,
 }
 

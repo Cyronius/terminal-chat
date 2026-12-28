@@ -13,7 +13,8 @@ use std::time::{Duration, Instant};
 pub const DEPTH: &str = "A_DEPTH";
 pub const MAX_DEPTH: u32 = 4;
 pub const NESTED: &str = "nested";
-const OPTIONS: [&str; 6] = ["--agent", "--setup", "--permissions", "--add-skill", "--add-mcp", "--help"];
+const FOLDER: &str = "a-session-";
+const OPTIONS: [&str; 8] = ["--agent", "--setup", "--startup", "--permissions", "--add-skill", "--add-mcp", "--version", "--help"];
 
 enum Event {
     In(Vec<u8>),
@@ -485,8 +486,24 @@ pub fn private_folder(name: &std::path::Path) -> Result<PathBuf> {
     anyhow::bail!("cannot create {}", name.display())
 }
 
+// The process number in the name of a session folder.
+pub fn owner(folder: &std::path::Path) -> Option<u32> {
+    let name = folder.file_name()?.to_str()?;
+    name.strip_prefix(FOLDER).or(name.strip_prefix("a-agent-"))?.split('-').next()?.parse().ok()
+}
+
+// A session that was killed cannot delete its own folder.
+fn remove_old(temp: &std::path::Path) {
+    for e in std::fs::read_dir(temp).into_iter().flatten().flatten() {
+        if e.file_type().is_ok_and(|t| t.is_dir()) && owner(&e.path()).is_some_and(|id| !console::is_running(id)) {
+            let _ = std::fs::remove_dir_all(e.path());
+        }
+    }
+}
+
 pub fn run(program: &[String], question: Option<String>) -> Result<()> {
-    let dir = private_folder(&std::env::temp_dir().join(format!("a-session-{}", std::process::id())))?;
+    std::thread::spawn(|| remove_old(&std::env::temp_dir()));
+    let dir = private_folder(&std::env::temp_dir().join(format!("{FOLDER}{}", std::process::id())))?;
     console::delete_on_close(&dir);
     let result = run_in(program, question, &dir);
     if cfg!(windows) {
@@ -510,6 +527,7 @@ fn run_in(program: &[String], question: Option<String>, dir: &std::path::Path) -
         std::thread::spawn(move || shells::list_powershell(Some(&file)));
     }
     let mut child = pair.slave.spawn_command(cmd)?;
+    std::fs::write(dir.join("shell"), child.process_id().unwrap_or(0).to_string())?;
     drop(pair.slave);
     let mut reader = pair.master.try_clone_reader()?;
     let writer = pair.master.take_writer()?;
@@ -634,6 +652,23 @@ mod tests {
         }
     }
 
+    // Traces: ASK-CLEAN
+    #[test]
+    fn only_folders_of_dead_sessions_go() {
+        let d = tempfile::tempdir().unwrap();
+        // No system gives this number to a process.
+        let dead = 4_000_000_001u32;
+        let live = std::process::id();
+        let names = [format!("a-session-{dead}"), format!("a-session-{dead}-1"), format!("a-agent-{dead}"), format!("a-session-{live}"), "a-session-notes".into(), format!("b-{dead}")];
+        for n in &names {
+            std::fs::create_dir(d.path().join(n)).unwrap();
+            std::fs::write(d.path().join(n).join("context"), "x").unwrap();
+        }
+        remove_old(d.path());
+        let left: Vec<bool> = names.iter().map(|n| d.path().join(n).exists()).collect();
+        assert_eq!(left, [false, false, false, true, true, true]);
+    }
+
     // Traces: ASK-COMPLETE
     #[test]
     fn tab_completes_names_and_options() {
@@ -643,6 +678,7 @@ mod tests {
         assert_eq!(t("@c"), ("@c".into(), vec!["@claude".into(), "@codex".into()]));
         assert_eq!(t("--agent @cl").0, "--agent @claude ");
         assert_eq!(t("--se").0, "--setup ");
+        assert_eq!(t("--st").0, "--startup ");
         for s in ["what does @cl", "wh", "", "@claude x", "--agent fix"] {
             assert_eq!(t(s), (s.into(), vec![]));
         }

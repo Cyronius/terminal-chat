@@ -13,6 +13,7 @@ mod permit;
 mod recorder;
 mod shells;
 mod skills;
+mod startup;
 mod suggest;
 mod timeline;
 mod tools;
@@ -37,12 +38,15 @@ a --setup               open the model wizard
 a --permissions         show and remove what the agent may do without a question
 a --add-skill <from>    add a skill from a folder or a GitHub address
 a --add-mcp <name> <command or address>  add tools for the agent from an MCP server
+a --startup on|off      start `a` with each new terminal window, or stop that
 a --init [program]      start a session with this program. In a session: a separate one";
 
 #[derive(Debug, PartialEq)]
 enum Request {
     Init(Vec<String>),
     Setup,
+    Startup(String),
+    Version,
     Permissions,
     AddSkill(String),
     AddMcp(Vec<String>),
@@ -70,6 +74,8 @@ fn parse(args: &[String]) -> Request {
     }
     match first {
         "--setup" if rest.is_empty() => Request::Setup,
+        "--startup" if matches!(rest, "" | "on" | "off") => Request::Startup(rest.into()),
+        "--version" | "-V" if rest.is_empty() => Request::Version,
         "--permissions" if rest.is_empty() => Request::Permissions,
         "--add-skill" if !rest.is_empty() => Request::AddSkill(rest.into()),
         // With more arguments, the shell already did the quotes.
@@ -87,7 +93,11 @@ fn parse(args: &[String]) -> Request {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let session = std::env::var_os(SESSION).map(PathBuf::from).filter(|d| d.is_dir());
+    let session = std::env::var_os(SESSION).map(PathBuf::from).filter(|d| d.is_dir() && is_ours(d));
+    if session.is_none() {
+        // A program that was started in a session, such as an editor, gives these to its own terminals.
+        [SESSION, recorder::DEPTH, "A_SHELL_PATH"].iter().for_each(|n| std::env::remove_var(n));
+    }
     let code = match go(&args, session.as_deref()) {
         Ok(code) => code,
         Err(e) => {
@@ -97,6 +107,12 @@ fn main() {
         }
     };
     std::process::exit(code);
+}
+
+// Two tests, because each one alone fails for some programs: a parent can be gone, and a tool can hide its terminal.
+fn is_ours(session: &Path) -> bool {
+    let shell = std::fs::read_to_string(session.join("shell")).ok().and_then(|s| s.parse().ok());
+    shell.is_some_and(console::same_terminal) || recorder::owner(session).is_some_and(|id| console::parents().iter().any(|p| p.0 == id))
 }
 
 fn go(args: &[String], session: Option<&Path>) -> Result<i32> {
@@ -111,6 +127,19 @@ fn go(args: &[String], session: Option<&Path>) -> Result<i32> {
     let file = config::path();
     match request {
         Request::Help => println!("{HELP}"),
+        Request::Version => println!("a {}", env!("CARGO_PKG_VERSION")),
+        Request::Startup(want) => {
+            match want.as_str() {
+                "" => ui::say(if startup::is_on() { "`a` starts with each new window." } else { "`a` does not start by itself. `a --startup on` changes that." }),
+                "on" => startup::turn_on()?,
+                _ => startup::turn_off()?,
+            }
+            if !want.is_empty() {
+                let mut cfg = Config::load(&file)?;
+                cfg.startup = Some(want == "on");
+                cfg.save(&file)?;
+            }
+        }
         Request::Init(program) => {
             let Some(outer) = session else { return start(&program, None) };
             if !separate(outer, &program) {
@@ -132,6 +161,7 @@ fn go(args: &[String], session: Option<&Path>) -> Result<i32> {
             match wizard::run(&mut cfg, &file, false)? {
                 Some(name) => {
                     remember(&mut cfg, &file, session, &name)?;
+                    ask_startup(&mut cfg, &file)?;
                     ui::say(&format!("Ready. `a <question>` now asks {name}."));
                 }
                 None => ui::say("Nothing changed."),
@@ -280,7 +310,10 @@ fn pick(profile: Option<String>, cfg: &mut Config, file: &Path, session: Option<
             None => {
                 need_terminal()?;
                 match wizard::run(cfg, file, true)? {
-                    Some(n) => n,
+                    Some(n) => {
+                        ask_startup(cfg, file)?;
+                        n
+                    }
                     None => {
                         ui::say("No model selected. Nothing was sent.");
                         return Ok(None);
@@ -291,6 +324,24 @@ fn pick(profile: Option<String>, cfg: &mut Config, file: &Path, session: Option<
     };
     remember(cfg, file, session, &name)?;
     Ok(Some(name))
+}
+
+fn ask_startup(cfg: &mut Config, file: &Path) -> Result<()> {
+    if cfg.startup.is_some() || startup::is_on() {
+        return Ok(());
+    }
+    let rows = [
+        ui::row("", "Yes", "it then knows what happened before you ask"),
+        ui::row("", "No", "you type `a` to start it"),
+    ];
+    let Some(n) = ui::choose("Start `a` with each new terminal window?", &rows, 0)? else { return Ok(()) };
+    cfg.startup = Some(n == 0);
+    cfg.save(file)?;
+    // The model works without this, so an error here must not stop the question.
+    if n == 0 {
+        startup::turn_on().unwrap_or_else(|e| ui::say(&format!("{e:#}")));
+    }
+    Ok(())
 }
 
 pub fn is_terminal() -> bool {
