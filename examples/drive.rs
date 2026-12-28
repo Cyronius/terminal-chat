@@ -699,6 +699,16 @@ fn startup(a: &str, r: &mut Report) {
         let _ = t.child.kill();
     }
 
+    let folder = home.join("a folder; echo x & y");
+    std::fs::create_dir_all(&folder).unwrap();
+    let there = format!("{}{}.", folder.display(), std::path::MAIN_SEPARATOR);
+    let mut t = Term::start(&[a, "--here", &there], &env);
+    t.until(20, |t| ["$ ", "PS "].iter().any(|p| t.text().contains(p)));
+    t.settle(1500);
+    t.type_("pwd\r");
+    r.check("--here opens a session in that folder", t.sees("a folder; echo x & y"), &t);
+    let _ = t.child.kill();
+
     let mut t = Term::start(&[a, "--startup", "off"], &env);
     let ok = t.sees("does not start by itself now");
     t.settle(300);
@@ -766,15 +776,17 @@ fn wizard(a: &str, r: &mut Report, first: bool) {
     r.check("the server's chat models are listed", ok && !t.text().contains("text-embedding-x"), &t);
     r.check("the key is not on the screen", !t.text().contains("good"), &t);
     t.type_("two\r");
-    let ok = t.sees("with each new terminal window?");
-    t.settle(300);
-    r.check("it asks once if `a` starts with each window", ok, &t);
-    t.keys("\x1b[B");
-    t.settle(200);
-    t.keys("\r");
+    if cfg!(unix) {
+        let ok = t.sees("with each new terminal window?");
+        t.settle(300);
+        r.check("it asks once if `a` starts with each window", ok, &t);
+        t.keys("\x1b[B");
+        t.settle(200);
+        t.keys("\r");
+    }
     let ok = t.sees("fake-two: The answer is forty-two.");
     let rc = std::fs::read_to_string(home.join(".bashrc")).unwrap();
-    r.check("the answer No is saved and changes no file", saved().contains("startup = false") && rc == "PS1='$ '\n", &t);
+    r.check("the startup files stay as they were", (cfg!(windows) || saved().contains("startup = false")) && rc == "PS1='$ '\n", &t);
     r.check("the original question is answered", ok && fake.question() == "why is the sky blue", &t);
     r.check("the profile is saved as last", saved().contains("last = \"fake-two\""), &t);
     t.settle(700);

@@ -23,6 +23,7 @@ A version tag on GitHub builds both installers and puts them on a release page. 
 | A pacman package for Omarchy | Omarchy is Arch Linux. pacman then knows, updates and removes the files. |
 | The package name is `a-terminal`, the command stays `a` | The AUR (the Arch user repository) already has a different package with the name `a`. The two packages must conflict if that one also installs `/usr/bin/a`. |
 | `a` itself writes the startup lines, not the installers | pacman must not change files in a home folder. One tested implementation then serves both systems. |
+| On Windows, `a` is an entry in Windows Terminal | The user decided this. A startup file opens a shell, then `a`, then a second shell. The entry opens only one. |
 
 ## Requirements
 
@@ -44,7 +45,7 @@ At each start, `a` deletes the folders of sessions whose process no longer runs.
 - `powershell -Command ...`, `bash -c ...` and scripts never start a session.
 - One `exit` closes the window.
 - If `a` is removed, the block does nothing and shows no error.
-- The setup wizard asks once if `a` must start with each shell. The answer "no" is saved.
+- On Linux, the setup wizard asks once if `a` must start with each shell. The answer "no" is saved. On Windows it does not ask, because `a` has its own entry in Windows Terminal.
 
 ### ASK-INIT (changed): The current shell is the parent program
 **Applies to:** terminal-chat
@@ -60,7 +61,9 @@ At each start, `a` deletes the folders of sessions whose process no longer runs.
 
 - It installs `a.exe` in `%LOCALAPPDATA%\Programs\a` and adds that folder to the PATH of the user.
 - An update works while `a` runs in other windows. It never closes a terminal. The old file gets a new name, and the next update deletes it.
-- One checkbox, on by default, runs `a --startup on`.
+- It adds an entry `a` to Windows Terminal, which opens PowerShell in a session. It changes no settings file and no startup file.
+- It adds "Open a here" to the menu of folders and drives in Explorer. In Windows 11, this item is under "Show more options".
+- Both are options of the installer, on by default.
 - The uninstaller runs `a --startup off`, then removes the program and the PATH entry. It asks before it removes settings and downloaded models.
 
 ### ASK-PACKAGE-OMARCHY: The Omarchy package
@@ -90,14 +93,7 @@ At each start, `a` deletes the folders of sessions whose process no longer runs.
 1. Done: ASK-CLEAN.
 2. Done: `a --startup`, with tests, and the question in the wizard.
 3. Done: `ASK-INIT`.
-4. Partly done: start time. Median of five starts on a busy PC, in turns:
-
-   | Shell | Without `a` | With `a` |
-   |---|---|---|
-   | Git Bash | 1.35 s | 2.83 s |
-   | PowerShell | 0.41 s | 1.18 s |
-
-   The startup files of Git Bash are slow and run in the outer shell and in the session. The session now loads only the part that a new shell needs, which saves 0.28 s. The next step can be that the outer shell gives its functions and aliases to the session. This can save about 0.7 s more, but it can break when a user has special startup files.
+4. Done: start time. `a` itself adds 0 to 65 ms. A window was slow because the startup file opened two shells. The entry in Windows Terminal opens one. PowerShell with `a` then takes about 0.41 s, the same as PowerShell with a profile and without `a`. On Linux, the time is not measured.
 5. Done: `packaging/windows/a.iss`. The GitHub build tests install, update during use, and uninstall on a clean Windows. On this PC, only the install was tested.
 6. Done: `packaging/arch/PKGBUILD`. The GitHub build installs and removes it in a clean Arch container. It also builds on Omarchy, but it is not installed there yet.
 7. Done: `.github/workflows/release.yml`, with a draft release as the test. The draft v0.1.0 has both files and waits for the user.

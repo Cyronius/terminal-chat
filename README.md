@@ -18,7 +18,7 @@ Your shell, your terminal and your prompt stay the same. `a` works in Windows Po
 
 Download the file for your system from the [releases](https://github.com/Cyronius/terminal-chat/releases).
 
-**Windows:** open `a-setup-<version>.exe`. It needs no administrator. Windows shows a warning, because the file has no paid signature: select "More info", then "Run anyway".
+**Windows:** open `a-setup-<version>.exe`. It needs no administrator. Windows shows a warning, because the file has no paid signature: select "More info", then "Run anyway". Then open Windows Terminal again and select **a** in the menu of the new-tab button. It opens PowerShell with `a` in it. Any other shell also works: type `a` in it to start. In Explorer, right-click a folder and select **Open a here** (in Windows 11, it is under "Show more options").
 
 **Omarchy and Arch Linux:**
 
@@ -42,7 +42,7 @@ cargo install --locked --git https://github.com/Cyronius/terminal-chat
 | `a` | Explains what just happened. Outside a session, it starts one. |
 | `a @name` | Selects a model or agent. `a @` lists them. |
 | `a --agent <task>` | Opens an agent that can edit files and run commands. It asks first. |
-| `a --startup on` | Starts `a` with each new terminal window. `off` stops that. |
+| `a --startup on` | Starts `a` with each new window of your shells. `off` stops that. |
 | `clear` or `cls` | Clears the window, and `a` forgets the conversation. |
 
 Alt+A opens the question line in other programs, for example in `python` or `vim`.

@@ -20,7 +20,7 @@ mod tools;
 mod ui;
 mod wizard;
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use config::Config;
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
@@ -44,6 +44,8 @@ a --init [program]      start a session with this program. In a session: a separ
 #[derive(Debug, PartialEq)]
 enum Request {
     Init(Vec<String>),
+    // From the folder menu of Explorer.
+    Here(PathBuf),
     Setup,
     Startup(String),
     Version,
@@ -59,6 +61,11 @@ enum Request {
 fn parse(args: &[String]) -> Request {
     if args.first().is_some_and(|a| a == "--init") {
         return Request::Init(args[1..].to_vec());
+    }
+    if let [first, folder] = args {
+        if first == "--here" {
+            return Request::Here(folder.into());
+        }
     }
     let text = args.join(" ");
     let text = text.trim();
@@ -127,6 +134,10 @@ fn go(args: &[String], session: Option<&Path>) -> Result<i32> {
     let file = config::path();
     match request {
         Request::Help => println!("{HELP}"),
+        Request::Here(folder) => {
+            std::env::set_current_dir(&folder).with_context(|| format!("cannot open {}", folder.display()))?;
+            return start(&[], None);
+        }
         Request::Version => println!("a {}", env!("CARGO_PKG_VERSION")),
         Request::Startup(want) => {
             match want.as_str() {
@@ -327,7 +338,8 @@ fn pick(profile: Option<String>, cfg: &mut Config, file: &Path, session: Option<
 }
 
 fn ask_startup(cfg: &mut Config, file: &Path) -> Result<()> {
-    if cfg.startup.is_some() || startup::is_on() {
+    // On Windows, `a` has its own entry in Windows Terminal, and a startup file would open two shells.
+    if cfg!(windows) || cfg.startup.is_some() || startup::is_on() {
         return Ok(());
     }
     let rows = [
@@ -431,6 +443,7 @@ mod tests {
         assert_eq!(p(&["--add-mcp", "x", "npx", "a b"]), Request::AddMcp(vec!["x".into(), "npx".into(), "a b".into()]));
         assert_eq!(p(&["--add-skill", "o/r/pdf"]), Request::AddSkill("o/r/pdf".into()));
         assert_eq!(p(&["what is -a"]), ask(None, "what is -a"));
+        assert_eq!(p(&["--here", "C:\\a b\\."]), Request::Here("C:\\a b\\.".into()));
         assert_eq!(p(&["--init", "mysql", "-u", "x"]), Request::Init(vec!["mysql".into(), "-u".into(), "x".into()]));
     }
 

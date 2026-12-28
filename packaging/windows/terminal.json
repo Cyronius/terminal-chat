@@ -1,0 +1,10 @@
+{
+  "profiles": [
+    {
+      "name": "a",
+      "commandline": "\"%LOCALAPPDATA%\\Programs\\a\\a.exe\" --init powershell.exe",
+      "icon": "%LOCALAPPDATA%\\Programs\\a\\a.ico",
+      "startingDirectory": "%USERPROFILE%"
+    }
+  ]
+}

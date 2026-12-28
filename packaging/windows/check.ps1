@@ -14,6 +14,13 @@ $before = UserPath
 Run $setup
 Need 'the program starts' ((& "$app\a.exe" --version) -match '^a \d')
 Need 'PATH has the folder once' (@((UserPath) -split ';' -eq $app).Count -eq 1)
+$entry = "$env:LOCALAPPDATA\Microsoft\Windows Terminal\Fragments\a\terminal.json"
+$own = (Get-Content -Raw $entry | ConvertFrom-Json).profiles[0]
+$line = [Environment]::ExpandEnvironmentVariables($own.commandline)
+Need 'Windows Terminal gets an entry that starts the program' ($own.name -eq 'a' -and $line -eq "`"$app\a.exe`" --init powershell.exe")
+Need 'the entry has its icon' (Test-Path ([Environment]::ExpandEnvironmentVariables($own.icon)))
+$menus = 'Directory\shell\a', 'Directory\Background\shell\a', 'Drive\shell\a' | ForEach-Object { "HKCU:\Software\Classes\$_" }
+foreach ($m in $menus) { Need "the folder menu has the program: $m" ((Get-Item "$m\command").GetValue('') -eq "`"$app\a.exe`" --here `"%V\.`"") }
 
 # A program that waits, so that the file is in use.
 $busy = Start-Process "$app\a.exe" '--init cmd.exe' -PassThru
@@ -36,5 +43,7 @@ Run "$app\unins000.exe"
 for ($i = 0; $i -lt 40 -and (Test-Path $app); $i++) { Start-Sleep -Milliseconds 500 }
 Need 'the session still runs after the uninstall' (-not $busy.HasExited)
 Need 'the folder is gone' (-not (Test-Path $app))
+Need 'the entry in Windows Terminal is gone' (-not (Test-Path $entry))
+Need 'the folder menu is as before' (-not ($menus | Where-Object { Test-Path $_ }))
 Need 'PATH is as before' ((UserPath).Trim(';') -eq $before.Trim(';'))
 Stop-Process $busy.Id

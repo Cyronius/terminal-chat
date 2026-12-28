@@ -15,14 +15,22 @@ ChangesEnvironment=yes
 ; `a` runs in each open terminal, and Setup must never close them.
 CloseApplications=no
 RestartApplications=no
-UninstallDisplayIcon={app}\a.exe
+SetupIconFile=a.ico
+UninstallDisplayIcon={app}\a.ico
 OutputDir=.
 OutputBaseFilename=a-setup-{#Version}
 WizardStyle=modern
 SolidCompression=yes
 
+[Tasks]
+Name: "terminal"; Description: "Add `a` to the menu of Windows Terminal"
+Name: "explorer"; Description: "Add ""Open a here"" to the folder menu of Explorer"
+
 [Files]
 Source: "{#Exe}"; DestDir: "{app}"; DestName: "a.exe"; Flags: ignoreversion
+Source: "a.ico"; DestDir: "{app}"
+; Windows Terminal reads this folder, so its settings file stays as it is.
+Source: "terminal.json"; DestDir: "{localappdata}\Microsoft\Windows Terminal\Fragments\a"; Tasks: terminal
 Source: "..\..\LICENSE-MIT"; DestDir: "{app}"
 Source: "..\..\LICENSE-APACHE"; DestDir: "{app}"
 Source: "..\..\THIRD-PARTY-LICENSES.txt"; DestDir: "{app}"
@@ -30,22 +38,22 @@ Source: "..\..\THIRD-PARTY-LICENSES.txt"; DestDir: "{app}"
 [Registry]
 Root: HKCU; Subkey: "Environment"; ValueType: expandsz; ValueName: "Path"; ValueData: "{olddata};{app}"; Check: NotInPath
 
-[Run]
-Filename: "{app}\a.exe"; Parameters: "--startup on"; Description: "Start `a` in each new terminal window"; Flags: postinstall skipifsilent; Check: IsFirst
+; `\.` at the end, because "C:\" would escape the quote.
+Root: HKCU; Subkey: "Software\Classes\Directory\shell\a"; ValueType: string; ValueData: "Open a here"; Flags: uninsdeletekey; Tasks: explorer
+Root: HKCU; Subkey: "Software\Classes\Directory\shell\a"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\a.ico"; Tasks: explorer
+Root: HKCU; Subkey: "Software\Classes\Directory\shell\a\command"; ValueType: string; ValueData: """{app}\a.exe"" --here ""%V\."""; Tasks: explorer
+Root: HKCU; Subkey: "Software\Classes\Directory\Background\shell\a"; ValueType: string; ValueData: "Open a here"; Flags: uninsdeletekey; Tasks: explorer
+Root: HKCU; Subkey: "Software\Classes\Directory\Background\shell\a"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\a.ico"; Tasks: explorer
+Root: HKCU; Subkey: "Software\Classes\Directory\Background\shell\a\command"; ValueType: string; ValueData: """{app}\a.exe"" --here ""%V\."""; Tasks: explorer
+Root: HKCU; Subkey: "Software\Classes\Drive\shell\a"; ValueType: string; ValueData: "Open a here"; Flags: uninsdeletekey; Tasks: explorer
+Root: HKCU; Subkey: "Software\Classes\Drive\shell\a"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\a.ico"; Tasks: explorer
+Root: HKCU; Subkey: "Software\Classes\Drive\shell\a\command"; ValueType: string; ValueData: """{app}\a.exe"" --here ""%V\."""; Tasks: explorer
 
 [UninstallDelete]
 Type: files; Name: "{app}\a.old-*.exe"
 Type: dirifempty; Name: "{app}"
 
 [Code]
-var
-  First: Boolean;
-
-function IsFirst: Boolean;
-begin
-  Result := First;
-end;
-
 function UserPath: String;
 begin
   if not RegQueryStringValue(HKCU, 'Environment', 'Path', Result) then
@@ -89,7 +97,6 @@ end;
 procedure CurStepChanged(Step: TSetupStep);
 begin
   if Step = ssInstall then begin
-    First := not FileExists(ExpandConstant('{app}\a.exe'));
     DeleteOld;
     MoveAway(ExpandConstant('{app}\a.old-'));
   end;
