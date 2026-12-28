@@ -60,6 +60,10 @@ mod unix {
         });
     }
 
+    pub fn from_explorer() -> Option<String> {
+        None
+    }
+
     pub fn is_terminal() -> bool {
         std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
     }
@@ -170,6 +174,23 @@ mod windows {
     pub fn delete_on_close(dir: &std::path::Path) {
         let _ = SESSION.set(dir.into());
         unsafe { SetConsoleCtrlHandler(Some(closing), 1) };
+    }
+
+    // The text after `a` in the address bar of Explorer, with its quotes, which normal arguments lose.
+    pub fn from_explorer() -> Option<String> {
+        if parents().first()?.1 != "explorer.exe" {
+            return None;
+        }
+        let line = unsafe {
+            let start = windows_sys::Win32::System::Environment::GetCommandLineW();
+            let len = (0..).take_while(|i| *start.add(*i) != 0).count();
+            String::from_utf16_lossy(std::slice::from_raw_parts(start, len))
+        };
+        let text = match line.strip_prefix('"') {
+            Some(rest) => rest.split_once('"').map_or("", |x| x.1),
+            None => line.split_once(char::is_whitespace).map_or("", |x| x.1),
+        };
+        Some(text.trim().into())
     }
 
     pub fn is_terminal() -> bool {

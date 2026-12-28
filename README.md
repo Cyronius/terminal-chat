@@ -18,7 +18,7 @@ Your shell, your terminal and your prompt stay the same. `a` works in Windows Po
 
 Download the file for your system from the [releases](https://github.com/Cyronius/terminal-chat/releases).
 
-**Windows:** open `a-setup-<version>.exe`. It needs no administrator. Windows shows a warning, because the file has no paid signature: select "More info", then "Run anyway". Then open Windows Terminal again and select **a** in the menu of the new-tab button. It opens PowerShell with `a` in it. Any other shell also works: type `a` in it to start. In Explorer, right-click a folder and select **Open a here** (in Windows 11, it is under "Show more options").
+**Windows:** open `a-setup-<version>.exe`. It needs no administrator. Windows shows a warning, because the file has no paid signature: select "More info", then "Run anyway". Then open Windows Terminal again and select **a** in the menu of the new-tab button. It opens PowerShell with `a` in it. Any other shell also works: type `a` in it to start. In Explorer, right-click a folder and select **Open a here** (in Windows 11, it is under "Show more options"). Or type `a <question>` in the address bar of Explorer: a terminal opens in that folder with the answer.
 
 **Omarchy and Arch Linux:**
 

@@ -709,6 +709,39 @@ fn startup(a: &str, r: &mut Report) {
     r.check("--here opens a session in that folder", t.sees("a folder; echo x & y"), &t);
     let _ = t.child.kill();
 
+    if cfg!(windows) {
+        // A copy of cmd with the name of Explorer starts `a` as the address bar does.
+        let fake = Fake::start();
+        let own = d.path().join("cfg2");
+        std::fs::create_dir_all(&own).unwrap();
+        config(&own, &fake.base);
+        let (explorer, go) = (d.path().join("explorer.exe"), d.path().join("go.cmd"));
+        std::fs::copy(r"C:\Windows\System32\cmd.exe", &explorer).unwrap();
+        let (e, g, own) = (s(&explorer), s(&go), s(&own));
+        let env = [("HOME", h.as_str()), ("USERPROFILE", h.as_str()), ("A_CONFIG_DIR", own.as_str())];
+        let ask = "why \"two words\" & 50% it's; $x `y";
+        for (what, name) in [("a question", ""), ("a question with a name", "@fake ")] {
+            *fake.last.lock().unwrap() = serde_json::Value::Null;
+            let text = ask.replace('&', "^&").replace('%', "%%");
+            std::fs::write(&go, format!("@set MSYSTEM=\r\n@cd /d \"{}\"\r\n@\"{a}\" {name}{text}\r\n", folder.display())).unwrap();
+            let mut t = Term::start(&[&e, "/d", "/c", &g], &env);
+            let ok = t.sees("fake: The answer is forty-two.");
+            r.check(&format!("Explorer: {what} arrives unchanged"), ok && fake.question() == ask, &t);
+            t.settle(700);
+            t.type_("(pwd).Path + '!'\r");
+            r.check("Explorer: the session stays open in that folder", t.sees("a folder; echo x & y!"), &t);
+            let _ = t.child.kill();
+        }
+        std::fs::write(&go, format!("@set MSYSTEM=\r\n@cd /d \"{}\"\r\n@\"{a}\" -a make a file\r\n", folder.display())).unwrap();
+        let mut t = Term::start(&[&e, "/d", "/c", &g], &env);
+        let ok = t.sees("Allow this?") && !folder.join("made.txt").exists();
+        t.settle(300);
+        t.type_("\x1b");
+        t.settle(500);
+        r.check("Explorer: -a opens the agent, which asks first", ok && !folder.join("made.txt").exists(), &t);
+        let _ = t.child.kill();
+    }
+
     let mut t = Term::start(&[a, "--startup", "off"], &env);
     let ok = t.sees("does not start by itself now");
     t.settle(300);

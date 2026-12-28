@@ -132,6 +132,12 @@ fn go(args: &[String], session: Option<&Path>) -> Result<i32> {
     });
     let request = parse(&exact.map_or_else(|| args.to_vec(), |q| vec![q]));
     let file = config::path();
+    if session.is_none() && !matches!(request, Request::Init(_) | Request::Here(_)) {
+        // Without a session, the window from Explorer closes before anybody can read the answer.
+        if let Some(text) = console::from_explorer() {
+            return start(&[], Some(text).filter(|t| !t.is_empty()));
+        }
+    }
     match request {
         Request::Help => println!("{HELP}"),
         Request::Here(folder) => {
