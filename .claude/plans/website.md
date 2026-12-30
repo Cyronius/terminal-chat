@@ -1,6 +1,6 @@
 # Website with a demo of `a` in the browser
 
-**Status:** changed on 2026-12-28. The page is now a short text with a GIF, in `site/`. Nothing is public. The interactive demo in `blood/` waits until a real shell can replace it
+**Status:** the page with a GIF is in `site/public`, and `.github/workflows/pages.yml` puts it online at `cyronius.github.io/terminal-chat`. The interactive demo in `blood/` waits until a real shell can replace it
 **Date:** 2026-12-28
 **Parent plan:** `ask-terminal-assistant.md`
 **Spec impact:** adds `ASK-SITE` and `ASK-DEMO`. No change to the program.
@@ -16,7 +16,7 @@ The user: "i think the web page should just be a gif demo of the behavior", "at 
 - Checked in Chrome, Edge and Firefox. The page uses no JavaScript, no SerumUI and no Blood.
 - SerumUI is MIT by its README. Only its `LICENSE` file is missing. This does not block the page.
 
-Before it goes public: a published release, and a GitHub Pages workflow.
+Release 0.1.3 is public since 2026-12-29, and the page workflow followed on the same day.
 
 The rest of this plan describes the interactive demo.
 
