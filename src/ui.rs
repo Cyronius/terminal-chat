@@ -5,6 +5,7 @@ use std::io::{stdout, IsTerminal, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Once};
 use std::time::Duration;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 pub const BRAND: &str = "\x1b[1;36ma\x1b[0m";
 const DIM: &str = "\x1b[2m";
@@ -380,6 +381,79 @@ pub fn end_status() {
     }
 }
 
+// Moves a word that does not fit to the next line. Text arrives in pieces, so a part of the word can already show.
+pub struct Wrap {
+    width: usize,
+    col: usize,
+    line: String,
+    word: String,
+    fence: bool,
+}
+
+impl Wrap {
+    // The cursor is at `col`. Text for a file or another program stays as it is.
+    pub fn new(col: usize) -> Wrap {
+        let shows = stdout().is_terminal() || std::env::var_os("A_ANIMATE").is_some();
+        let cols = terminal::size().ok().filter(|_| shows).map_or(0, |s| s.0 as usize);
+        Wrap::with(cols, col)
+    }
+
+    fn with(cols: usize, col: usize) -> Wrap {
+        // The last column stays empty, because terminals disagree about the cursor there.
+        Wrap { width: cols.saturating_sub(1), col, line: String::new(), word: String::new(), fence: false }
+    }
+
+    // A line break in a command, code or a table would change it.
+    fn fixed(&self) -> bool {
+        self.fence || ["$ ", "    ", "\t", "|", "```"].iter().any(|s| self.line.starts_with(s))
+    }
+
+    pub fn push(&mut self, text: &str) -> String {
+        if self.width < 10 {
+            return text.into();
+        }
+        let mut out = String::new();
+        for c in text.chars() {
+            if c == '\n' {
+                self.fence ^= self.line.trim_start().starts_with("```");
+                self.line.clear();
+                self.word.clear();
+                self.col = 0;
+                out.push(c);
+                continue;
+            }
+            let n = if c == '\t' { 8 - self.col % 8 } else { c.width().unwrap_or(0) };
+            self.line.push(c);
+            let word = self.word.width();
+            if self.col + n > self.width && !self.fixed() {
+                if c.is_whitespace() {
+                    self.word.clear();
+                    self.col = self.width;
+                    continue;
+                }
+                // The terminal itself breaks a word that is longer than a line.
+                if word + n <= self.width {
+                    if word > 0 {
+                        out += &format!("\x1b[{word}D\x1b[K");
+                    }
+                    out.push('\n');
+                    out += &self.word;
+                    self.col = word;
+                }
+            }
+            self.col = if self.col + n > self.width + 1 { n } else { self.col + n };
+            // Chinese and Japanese text has no spaces and can break after each letter.
+            if c.is_whitespace() || n == 2 {
+                self.word.clear();
+            } else {
+                self.word.push(c);
+            }
+            out.push(c);
+        }
+        out
+    }
+}
+
 fn visible(s: &str) -> usize {
     clip_at(s, usize::MAX).1
 }
@@ -433,6 +507,35 @@ mod tests {
         assert_eq!(press(&mut l, &[KeyCode::Down, KeyCode::Enter]), Some(Some(vec![1])));
         let r = press(&mut l, &[KeyCode::Char(' '), KeyCode::Down, KeyCode::Char(' '), KeyCode::Enter]);
         assert_eq!(r, Some(Some(vec![1, 2])));
+    }
+
+    // The lines on a screen of 20 columns. A line that only the terminal broke is still one line, with the text in pieces of `size` letters.
+    fn wrapped(text: &str, size: usize) -> Vec<String> {
+        let mut screen = vt100::Parser::new(12, 20, 0);
+        screen.process(b"fake: ");
+        let mut wrap = Wrap::with(20, 6);
+        for piece in text.chars().collect::<Vec<_>>().chunks(size) {
+            screen.process(wrap.push(&piece.iter().collect::<String>()).replace('\n', "\r\n").as_bytes());
+        }
+        screen.screen().contents().lines().map(|l| l.trim_end().to_string()).collect()
+    }
+
+    // Traces: ASK-WRAP
+    #[test]
+    fn a_word_moves_to_the_next_line() {
+        for (text, rows) in [
+            ("It says that it can't be used here", &["fake: It says that", "it can't be used", "here"][..]),
+            ("exactly 13chr then", &["fake: exactly 13chr", "then"]),
+            ("a word\n\nnew line", &["fake: a word", "", "new line"]),
+            ("see https://example.com/a/long/path now", &["fake: see", "https://example.com/a/long/path now"]),
+            ("ok\n$ git log --oneline -n 3", &["fake: ok", "$ git log --oneline -n 3"]),
+            ("ok\n```\nlet number = compute(1);\n```\nand more words after it", &["fake: ok", "```", "let number = compute(1);", "```", "and more words", "after it"]),
+            ("\u{4f60}\u{597d}\u{4f60}\u{597d}\u{4f60}\u{597d}\u{4f60}\u{597d}", &["fake: \u{4f60}\u{597d}\u{4f60}\u{597d}\u{4f60}\u{597d}", "\u{4f60}\u{597d}"]),
+        ] {
+            for size in [1, 3, 100] {
+                assert_eq!(wrapped(text, size), rows, "{text:?} in pieces of {size}");
+            }
+        }
     }
 
     // Traces: ASK-SKILLS

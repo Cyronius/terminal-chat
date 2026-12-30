@@ -262,6 +262,8 @@ fn serve(mut s: TcpStream, seen: Arc<Mutex<serde_json::Value>>) {
             Some("correct" | "wrong") => "\n$ no-such-program -x",
             _ => "",
         };
+        let long = "and it was seventeen words before ".repeat(12);
+        let end = if question.starts_with("long") { long.as_str() } else { end };
         for p in ["<thi", "nk>SECRET</think>", "The answer ", "is forty-two.", end] {
             t += &format!("data: {}\n\n", serde_json::json!({"choices": [{"delta": {"content": p}}]}));
         }
@@ -499,6 +501,15 @@ fn main() {
         let s = fake.session();
         let ok = s.contains("\n1\n2\n3\n") && s.contains("\n299\n300\n[exit code 0]");
         r.check("output longer than the screen is complete", ok, &t);
+
+        t.clear();
+        t.type_("a long one\r");
+        t.sees("forty-two");
+        t.settle(700);
+        let text = t.text();
+        let rows: Vec<&str> = text.lines().skip_while(|l| !l.contains("forty-two")).take(4).map(str::trim_end).collect();
+        let whole = |l: &&str| l.split(' ').all(|w| "fake: The answer is forty-two.and it was seventeen words before".split(' ').any(|x| x == w || w == "and"));
+        r.check("a long answer wraps between words", rows.len() == 4 && rows[..3].iter().all(|l| l.len() > 100) && rows.iter().all(whole), &t);
 
         t.clear();
         t.type_("a slow one\r");

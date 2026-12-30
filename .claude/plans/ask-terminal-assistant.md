@@ -159,6 +159,11 @@ The first question with no model set up opens a one-screen wizard. `a --init` ne
 
 The `a` is a lowercase letter in cyan, without a background color. It changes to its versions with accents, such as á, ẫ and å, and keeps its color, while `a` searches, downloads, starts a server or waits for an answer. It disappears when the answer starts. The cursor is hidden until the user can type again, also after Ctrl+C.
 
+### ASK-WRAP: Answers wrap between words
+**Verification:** test
+
+A word that does not fit at the end of a line moves to the next line, also while the answer still arrives. Commands, code and tables keep their lines. An answer that goes to a file or another program does not change.
+
 ### ASK-PROFILE-DETECT: Find agents and models
 **Verification:** test
 

@@ -93,11 +93,12 @@ pub struct Printer<'a> {
     pub started: bool,
     all: String,
     silent: bool,
+    wrap: ui::Wrap,
 }
 
 impl<'a> Printer<'a> {
     pub fn new(name: &'a str) -> Printer<'a> {
-        Printer { name, started: false, all: String::new(), silent: false }
+        Printer { name, started: false, all: String::new(), silent: false, wrap: ui::Wrap::new(name.chars().count() + 2) }
     }
 
     pub fn silent(name: &'a str) -> Printer<'a> {
@@ -116,7 +117,7 @@ impl<'a> Printer<'a> {
         }
         self.all.push_str(t);
         // A model must not control the terminal.
-        print!("{}", crate::tools::show(t));
+        print!("{}", self.wrap.push(&crate::tools::show(t)));
         let _ = std::io::stdout().flush();
     }
 }
