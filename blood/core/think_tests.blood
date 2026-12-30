@@ -1,0 +1,11 @@
+// The same case as the test in src/ask.rs, 2026-12-30.
+namespace core
+
+test "thinking is hidden wherever the text is cut" {
+    let all = "a<think>secret < b</think>c <b> d"
+    for cut in 0..(all.len() + 1) {
+        let t = Think {}
+        let got = "${t.push(all[0..cut])}${t.push(all[cut..all.len()])}${t.finish()}"
+        assert got == "ac <b> d"
+    }
+}

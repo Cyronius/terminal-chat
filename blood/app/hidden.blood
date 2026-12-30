@@ -1,0 +1,248 @@
+// The hidden terminal with the shell, 2026-12-30. On Windows it is here and not from the package `pty`,
+// because that one looks for output with sleeps, and stops each program of the session at the end.
+namespace app
+
+@derive(Copy)
+@repr(transparent)
+struct Ptr { priv addr: u64 }
+
+fn ptr(addr: u64) -> Option<Ptr> { if addr == 0 { .None } else { .Some(Ptr { addr }) } }
+
+fn address(p: Option<Ptr>) -> u64 { match p { .Some(x) => x.addr, .None => 0 } }
+
+@derive(Copy)
+@repr(C)
+struct Count { value: u32 }
+
+@derive(Copy)
+@repr(C)
+struct Started { process: u64, thread: u64, process_id: u32, thread_id: u32 }
+
+shareable extern service Win {
+    @target(os: "windows")
+    fn last_error() -> u32 = "GetLastError";
+    @target(os: "windows")
+    fn close(handle: u64) -> i32 = "CloseHandle";
+    @target(os: "windows")
+    fn create_pipe(mut read: u64, mut write: u64, attrs: Option<Ptr>, size: u32) -> i32 = "CreatePipe";
+    @target(os: "windows")
+    fn create_console(size: u32, input: u64, output: u64, flags: u32, mut console: u64) -> i32 = "CreatePseudoConsole";
+    @target(os: "windows")
+    fn resize_console(console: u64, size: u32) -> i32 = "ResizePseudoConsole";
+    @target(os: "windows")
+    fn close_console(console: u64) = "ClosePseudoConsole";
+    @target(os: "windows")
+    fn init_attrs(list: Option<Ptr>, count: u32, flags: u32, mut size: u64) -> i32 = "InitializeProcThreadAttributeList";
+    @target(os: "windows")
+    fn update_attr(list: Option<Ptr>, flags: u32, attr: u64, value: Option<Ptr>, size: u64, prev: Option<Ptr>, back: Option<Ptr>) -> i32 = "UpdateProcThreadAttribute";
+    @target(os: "windows")
+    fn create_process(@ptr app: Option<[u16]>, @ptr mut line: [u16], p: Option<Ptr>, t: Option<Ptr>, inherit: i32, flags: u32, @ptr env: Option<[u16]>, @ptr folder: Option<[u16]>, @ptr start: [u64], mut out: Started) -> i32 = "CreateProcessW";
+    @target(os: "windows")
+    fn heap() -> u64 = "GetProcessHeap";
+    @target(os: "windows")
+    fn alloc(heap: u64, flags: u32, bytes: u64) -> Option<Ptr> = "HeapAlloc";
+    @target(os: "windows")
+    fn wait(handle: u64, ms: u32) -> u32 = "WaitForSingleObject";
+    @target(os: "windows")
+    fn read_file(handle: Option<Ptr>, @ptr mut buf: [u8], size: u32, mut got: Option<Count>, overlapped: Option<Ptr>) -> i32 = "ReadFile";
+    @target(os: "windows")
+    fn write_file(handle: Option<Ptr>, @ptr buf: [u8], size: u32, mut wrote: Option<Count>, overlapped: Option<Ptr>) -> i32 = "WriteFile";
+    @target(os: "windows")
+    fn std_handle(which: u32) -> u64 = "GetStdHandle";
+    @target(os: "windows")
+    fn get_mode(handle: u64, mut mode: u32) -> i32 = "GetConsoleMode";
+    @target(os: "windows")
+    fn set_mode(handle: u64, mode: u32) -> i32 = "SetConsoleMode";
+    @target(os: "windows")
+    fn input_page() -> u32 = "GetConsoleCP";
+    @target(os: "windows")
+    fn set_input_page(page: u32) -> i32 = "SetConsoleCP";
+    @target(os: "windows")
+    fn output_page() -> u32 = "GetConsoleOutputCP";
+    @target(os: "windows")
+    fn set_output_page(page: u32) -> i32 = "SetConsoleOutputCP";
+    @target(os: "windows")
+    fn screen_info(handle: u64, @ptr mut info: [u16]) -> i32 = "GetConsoleScreenBufferInfo";
+    @target(os: "windows")
+    fn read_console(handle: u64, @ptr mut buf: [u16], size: u32, mut got: u32, control: Option<Ptr>) -> i32 = "ReadConsoleW";
+    @target(os: "windows")
+    fn console_processes(@ptr mut ids: [u32], count: u32) -> u32 = "GetConsoleProcessList";
+    @target(os: "windows")
+    fn snapshot(flags: u32, process: u32) -> u64 = "CreateToolhelp32Snapshot";
+    @target(os: "windows")
+    fn first_process(list: u64, @ptr mut entry: [u32]) -> i32 = "Process32FirstW";
+    @target(os: "windows")
+    fn next_process(list: u64, @ptr mut entry: [u32]) -> i32 = "Process32NextW";
+    @target(os: "windows")
+    fn command_line() -> Option<Ptr> = "GetCommandLineW";
+    @target(os: "windows")
+    fn length(text: Option<Ptr>) -> i32 = "lstrlenW";
+    @target(os: "windows")
+    fn copy(@ptr mut to: [u16], from: Option<Ptr>, bytes: u64) = "RtlMoveMemory";
+    @target(os: "windows")
+    fn set_folder(@ptr path: [u16]) -> i32 = "SetCurrentDirectoryW";
+    @target(os: "windows")
+    fn waiting_events(handle: u64, mut count: u32) -> i32 = "GetNumberOfConsoleInputEvents";
+    @target(os: "windows")
+    fn read_events(handle: u64, @ptr mut events: [u32], count: u32, mut got: u32) -> i32 = "ReadConsoleInputW";
+}
+
+@derive(Copy, Eq)
+pub struct Size { pub rows: u16, pub cols: u16 }
+
+// Numbers that a thread can use while this program writes and resizes.
+@derive(Copy)
+pub struct Ends { priv output: u64, priv process: u64 }
+
+pub struct Hidden {
+    priv console: u64 = 0,
+    priv input: u64 = 0,
+    priv ends: Ends,
+    pub pid: u32,
+    priv unix: Option<pty.Pty> = .None,
+}
+
+pub struct Launch { pub program: str, pub args: Vec<str>, pub set: Vec<(str, str)>, pub unset: Vec<str> }
+
+pub fn Hidden.ends(h: Hidden) -> Ends { h.ends }
+
+pub fn Hidden.start(l: Launch, size: Size) -> Hidden needs { Win, pty.PtySys, std.os.Libc, std.sys.Env } fails { std.sys.IoError } {
+    if on_windows() { return win_start(l, size)? }
+    let env = pty.EnvPolicy.Overlay { set: l.set.clone(), unset: l.unset.clone() }
+    let p = pty.Pty.spawn(l.program, l.args, pty.SpawnOptions { env, ..pty.SpawnOptions.new(pty.WinSize.new(size.rows, size.cols)) })?
+    let pid = p.process_id().raw()
+    let fd = p.wait_handle().as_raw_fd() ?? -1
+    Hidden { ends: Ends { output: fd.to_u64(), process: pid.to_u64() }, pid, unix: .Some(move p) }
+}
+
+fn pack(s: Size) -> u32 { s.cols.to_u32() | (s.rows.to_u32() << 16) }
+
+fn win_env(l: Launch) -> Vec<u16> needs { std.sys.Env } {
+    let lines: Vec<str> = []
+    for v in std.sys.Env.vars() {
+        let drop = l.unset.any { n => std.text.eq_ignore_ascii_case(n, v.0) }
+        if !drop { lines.push("${v.0}=${v.1}") }
+    }
+    for v in l.set { lines.push("${v.0}=${v.1}") }
+    std.sys.win_build_env_block(lines)
+}
+
+fn win_start(l: Launch, size: Size) -> Hidden needs { Win, std.sys.Env } fails { std.sys.IoError } {
+    if !(std.os.target() is .Windows) { fail std.sys.io_of(std.os.ENOSYS, l.program) }
+    let (in_r, in_w, out_r, out_w, console) = (0u64, 0u64, 0u64, 0u64, 0u64)
+    if Win.create_pipe(mut in_r, mut in_w, .None, 0) == 0 || Win.create_pipe(mut out_r, mut out_w, .None, 0) == 0 {
+        fail std.sys.win_error_to_io(Win.last_error(), l.program)
+    }
+    // Keep the cursor place, do not draw everything again after a resize, and send complete key events.
+    if Win.create_console(pack(size), in_r, out_w, 7, mut console) != 0 { fail std.sys.win_error_to_io(Win.last_error(), l.program) }
+    let bytes: u64 = 0
+    let _ = Win.init_attrs(.None, 1, 0, mut bytes)
+    let list = Win.alloc(Win.heap(), 8, bytes)
+    if Win.init_attrs(list, 1, 0, mut bytes) == 0 || Win.update_attr(list, 0, 0x0002_0016, ptr(console), 8, .None, .None) == 0 {
+        fail std.sys.win_error_to_io(Win.last_error(), l.program)
+    }
+    // STARTUPINFOEXW: its size, "use these handles", three handles that are not valid, and the list.
+    let start: [u64; 14] = [0u64; 14]
+    start[0] = 112
+    start[7] = 0x100 << 32
+    for i in 10..13u64 { start[i] = std.u64.MAX }
+    start[13] = address(list)
+    let program = std.sys.utf8_to_utf16_nul(l.program)
+    let cmd = std.sys.command(l.program)
+    cmd.args = l.args.clone()
+    let line = std.sys.utf8_to_utf16_nul(std.sys.win_command_line_for(cmd))
+    let env = win_env(l)
+    let made = Started { process: 0, thread: 0, process_id: 0, thread_id: 0 }
+    let ok = {
+        let mut_line: [u16] = line.slice_mut(0, line.len())
+        Win.create_process(.Some(program.view_of()), mut mut_line, .None, .None, 0, 0x0008_0400, .Some(env.view_of()), .None, start[0..14], mut made)
+    }
+    let error = Win.last_error()
+    let _ = Win.close(in_r)
+    let _ = Win.close(out_w)
+    if ok == 0 {
+        Win.close_console(console)
+        fail std.sys.win_error_to_io(error, l.program)
+    }
+    let _ = Win.close(made.thread)
+    Hidden { console, input: in_w, ends: Ends { output: out_r, process: made.process }, pid: made.process_id }
+}
+
+// Waits for output. An empty answer means that there is no more.
+pub fn Ends.read(e: Ends) -> Vec<u8> needs { Win, std.os.Libc } {
+    let buf: Vec<u8> = Vec.filled(65536, 0u8)
+    if std.os.target() is .Windows {
+        let got: Option<Count> = .Some(Count { value: 0 })
+        let ok = {
+            let all: [u8] = buf.slice_mut(0, 65536)
+            Win.read_file(ptr(e.output), mut all, 65536, mut got, .None)
+        }
+        let n = match got { .Some(c) => c.value.to_u64(), .None => 0 }
+        buf.truncate(if ok == 0 { 0 } else { n })
+        return buf
+    }
+    let n: i64 = loop {
+        let all: [u8] = buf.slice_mut(0, 65536)
+        let r: Result<i64, std.os.Errno> = try std.os.Libc.read(e.output.to_i32(), mut all)
+        match r {
+            .Ok(n) => break n,
+            .Err(x) => if x.code != std.os.EINTR { break 0 },
+        }
+    }
+    buf.truncate(std.num.max(n, 0).to_u64())
+    buf
+}
+
+// Waits until the shell stops.
+pub fn Ends.wait(e: Ends) needs { Win, Posix } {
+    if std.os.target() is .Windows {
+        let _ = Win.wait(e.process, 0xffff_ffff)
+    } else {
+        // WEXITED, and WNOWAIT, so that `close` can still read the result.
+        let info: Vec<u64> = Vec.filled(16, 0u64)
+        let keep: i32 = if std.os.target() is .MacOs { 0x20 } else { 0x0100_0000 }
+        let all: [u64] = info.slice_mut(0, 16)
+        let _ = Posix.waitid(1, e.process.to_u32(), mut all, 4 | keep)
+    }
+}
+
+pub fn Hidden.write(mut h: Hidden, bytes: [u8]) needs { Win, pty.PtySys, std.os.Libc } {
+    if std.os.target() is .Windows {
+        write_all(h.input, bytes)
+        return
+    }
+    match move h.unix {
+        .Some(p) => {
+            let _ = try pty.Pty.write_all(mut p, bytes)
+            h.unix = .Some(move p)
+        }
+        .None => { h.unix = .None }
+    }
+}
+
+fn write_all(handle: u64, bytes: [u8]) needs { Win } {
+    if !(std.os.target() is .Windows) { return }
+    let at: u64 = 0
+    while at < bytes.len() {
+        let n = std.num.min(bytes.len() - at, 32768)
+        let wrote: Option<Count> = .Some(Count { value: 0 })
+        if Win.write_file(ptr(handle), bytes[at..(at + n)], n.to_u32(), mut wrote, .None) == 0 { return }
+        let done = match wrote { .Some(c) => c.value.to_u64(), .None => 0 }
+        if done == 0 { return }
+        at += done
+    }
+}
+
+pub fn Hidden.resize(h: Hidden, size: Size) needs { Win, pty.PtySys } {
+    if std.os.target() is .Windows {
+        let _ = Win.resize_console(h.console, pack(size))
+    } else if h.unix is .Some(p) {
+        let _ = try p.resize(pty.WinSize.new(size.rows, size.cols))
+    }
+}
+
+pub fn Hidden.close(move h: Hidden) needs { Win, pty.PtySys, std.os.Libc } {
+    let Hidden { console, unix, .. } = move h
+    if std.os.target() is .Windows { Win.close_console(console) }
+    if move unix is .Some(p) { let _ = pty.Pty.close(move p) }
+}

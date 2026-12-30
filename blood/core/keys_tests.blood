@@ -1,0 +1,50 @@
+// The same cases as the tests in src/keys.rs, 2026-12-30.
+namespace core
+
+fn keys(s: str) -> Vec<Key> {
+    let d = Decoder.new()
+    [p.key for p in d.push(std.bytes.of_str(s))]
+}
+
+// Each character as its own Windows key event.
+fn events(s: str) -> str {
+    let out = ""
+    for c in std.bytes.of_str(s) { out.push("\x1b[0;0;${c};1;0;1_") }
+    out
+}
+
+test "plain keys and Windows keys are the same" {
+    assert keys("a \r") == [Key.Char('a'), Key.Char(' '), Key.Enter]
+    let win = "\x1b[65;30;97;1;0;1_\x1b[65;30;97;0;0;1_\x1b[32;57;32;1;0;1_\x1b[13;28;13;1;0;1_"
+    assert keys(win) == [Key.Char('a'), Key.Ignore, Key.Char(' '), Key.Enter]
+    assert keys("\x1ba") == [Key.Alt('a')]
+    assert keys("\x1b[<0;5;2M\x1b[<0;5;2m\x1b[<2;5;2M") == [Key.Mouse(.Some(Place { col: 4, row: 1 })), Key.Mouse(.None), Key.Mouse(.None)]
+    assert keys("\x1b[65;30;97;1;2;1_") == [Key.Alt('a')]
+    assert keys("\x1b[0;0;55357;1;0;1_\x1b[0;0;56832;1;0;1_") == [Key.Ignore, Key.Char(0x1f600)]
+}
+
+// Traces: ASK-SUGGEST
+test "a sequence in single key events is one key" {
+    let d = Decoder.new()
+    let click = events("\x1b[<0;5;2M")
+    let x = events("x")
+    let found = d.push(std.bytes.of_str("${click}${x}"))
+    assert found.len() == 2 && found[0].key == Key.Mouse(.Some(Place { col: 4, row: 1 })) && found[1].key == Key.Char('x')
+    assert found[0].raw == std.bytes.of_str(click) && found[1].raw == std.bytes.of_str(x)
+    let esc = events("\x1b")
+    assert d.push(std.bytes.of_str(esc)).is_empty() && d.lone_esc()
+    let last = d.take_esc()
+    assert last.len() == 1 && last[0].key == Key.Esc && last[0].raw == std.bytes.of_str(esc)
+    assert d.push(std.bytes.of_str(events("\x1b[12;1R")))[0].key == Key.Reply
+}
+
+test "sequences in two parts wait for the rest" {
+    let d = Decoder.new()
+    assert d.push(b"\x1b[65;30").is_empty()
+    assert d.push(b";97;1;0;1_")[0].key == Key.Char('a')
+    assert d.push(b"\x1b").is_empty() && d.lone_esc()
+    assert d.push(b"a")[0].key == Key.Alt('a')
+    let e = std.bytes.of_str("é")
+    assert d.push(e[0..1]).is_empty()
+    assert d.push(e[1..2])[0].key == Key.Char(0xe9)
+}

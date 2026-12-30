@@ -1,0 +1,243 @@
+// The programs, arguments and files of a shell command. The first part of src/permit.rs, 2026-12-30.
+namespace app
+
+const WITH_SUBCOMMANDS: [str; 11] = ["git", "cargo", "npm", "pnpm", "yarn", "dotnet", "docker", "kubectl", "gh", "go", "uv"]
+
+@derive(Eq, Show)
+pub struct Parsed {
+    // Every program in the command with its arguments. None is a word that is only known when it runs.
+    pub parts: Vec<Vec<Option<str>>> = [],
+    pub reads: Vec<str> = [],
+    pub writes: bool = false,
+    pub unclear: bool = false,
+    pub broken: bool = false,
+    pub chain: bool = false,
+}
+
+pub fn parse_command(command: str, shell: Kind) -> Parsed needs { syntax.Parser } {
+    let powershell = shell is .PowerShell
+    let t = syntax.parse(command, powershell)
+    let p = Parsed {}
+    if t.nodes.is_empty() {
+        p.unclear = true
+        return p
+    }
+    p.broken = t.broken
+    p.unclear = t.broken || has_odd(command, powershell) || powershell && command.contains("--%") || !powershell && command.contains("\\\n")
+    if powershell { p.powershell(t, 0, command) } else { p.bash(t, 0, command) }
+    if p.parts.is_empty() || (p.parts.any { words => words.any { w => w.is_none() } }) { p.unclear = true }
+    p
+}
+
+// Characters that do not show, and in PowerShell typographic quotes and dashes, which it accepts and the parser does not.
+fn has_odd(s: str, powershell: bool) -> bool {
+    for c in s.chars() {
+        if c < 32 && c != 10 && c != 9 || c >= 127 && c <= 0xa0 || c == 0x1680 || c >= 0x2000 && c <= 0x200a || c == 0x2028 || c == 0x2029 || c == 0x202f || c == 0x205f || c == 0x3000 { return true }
+        if powershell && (c == '`' || c >= 0x2010 && c <= 0x201f) { return true }
+    }
+    false
+}
+
+fn one(kind: str, list: [str]) -> bool {
+    for x in list { if x == kind { return true } }
+    false
+}
+
+fn digits(s: str) -> bool {
+    for b in std.bytes.of_str(s) { if b < '0' || b > '9' { return false } }
+    true
+}
+
+// Without the characters of `set` at the start.
+fn after(s: str, set: str) -> str {
+    let at: u64 = 0
+    let all = std.bytes.of_str(s)
+    while at < s.len() && has_byte(set, all[at]) { at += 1 }
+    s[at..s.len()].clone()
+}
+
+// The text between two quotes. None when one of them is missing.
+fn inside(s: str, quote: str) -> Option<str> {
+    if s.len() < 2 || !s.starts_with(quote) || !s.ends_with(quote) { .None } else { .Some(s[1..(s.len() - 1)].clone()) }
+}
+
+fn Parsed.bash(mut p: Parsed, t: syntax.Tree, i: u64, s: str) {
+    let kind = t.nodes[i].kind.clone()
+    if kind == "command" {
+        let words: Vec<Option<str>> = []
+        for c in t.nodes[i].children {
+            let k = t.nodes[c].kind.clone()
+            if k == "command_name" {
+                words.push(if t.nodes[c].children.is_empty() { .None } else { bash_word(t, t.nodes[c].children[0], s) })
+            } else if !one(k, ["file_redirect", "variable_assignment", "heredoc_redirect", "herestring_redirect"]) {
+                words.push(bash_word(t, c, s))
+            }
+            if !one(k, ["word", "number", "string_content"]) { p.bash(t, c, s) }
+        }
+        p.parts.push(words)
+        return
+    }
+    if kind == "file_redirect" {
+        let parts = t.nodes[i].children.clone()
+        let how = ""
+        for c in parts { if how.is_empty() && !t.nodes[c].named { how = t.nodes[c].kind.clone() } }
+        let to: Option<str> = if parts.is_empty() { .None } else { bash_word(t, parts[parts.len() - 1], s) }
+        let known = to.clone() ?? ""
+        if to.is_some() && (how == ">&" || how == "<&") && (known == "-" || digits(known)) || known == "/dev/null" {
+        } else if to.is_some() && how == "<" { p.reads.push(known) } else { p.writes = true }
+        for c in parts { if t.nodes[c].kind.contains("substitution") { p.bash(t, c, s) } }
+        return
+    }
+    let plain = one(kind, ["program", "list", "pipeline", "subshell", "redirected_statement", "negated_command", "comment", "command_name", "string", "raw_string", "concatenation", "word", "number", "string_content"])
+    if t.nodes[i].named && !plain || !t.nodes[i].named && kind == "&" { p.unclear = true }
+    for c in t.nodes[i].children { p.bash(t, c, s) }
+}
+
+fn Parsed.powershell(mut p: Parsed, t: syntax.Tree, i: u64, s: str) {
+    let kind = t.nodes[i].kind.clone()
+    if kind != "command" {
+        if kind == "&&" || kind == "||" { p.chain = true }
+        let plain = one(kind, ["program", "statement_list", "pipeline", "pipeline_chain", "pipeline_chain_tail", "empty_statement", "comment"])
+        if t.nodes[i].named && !plain || !t.nodes[i].named && kind == "&" { p.unclear = true }
+        for c in t.nodes[i].children { p.powershell(t, c, s) }
+        return
+    }
+    let words: Vec<Option<str>> = []
+    for c in t.nodes[i].children {
+        let k = t.nodes[c].kind.clone()
+        if k == "command_name" {
+            let text = part(t, c, s)
+            words.push(if has_any(text, "$$\"'@") { .None } else { .Some(text) })
+        } else if k == "command_name_expr" {
+            words.push(powershell_word(t, c, s))
+        } else if k == "command_elements" {
+            let end: Option<u64> = .None
+            for e in t.nodes[c].children {
+                let k = t.nodes[e].kind.clone()
+                if k == "command_argument_sep" || k == "," {
+                    end = .None
+                    continue
+                }
+                let text = part(t, e, s)
+                if k == "redirection" {
+                    p.redirection(t, e, s)
+                } else if end == .Some(t.nodes[e].start) {
+                    // Two pieces without a space are one word, such as ."./x".
+                    words.push(.None)
+                } else if k == "generic_token" && has_any(text, "<>") {
+                    // Without a space, the parser takes `a>b` for one word.
+                    let to = after(text, "0123456789*").lower()
+                    if to != ">$$null" && to != ">>$$null" && to != ">&1" { p.writes = true }
+                } else {
+                    let w = powershell_word(t, e, s)
+                    if w.is_none() { p.powershell(t, e, s) }
+                    words.push(w)
+                }
+                end = .Some(t.nodes[e].end)
+            }
+        } else { p.unclear = true }
+    }
+    p.parts.push(words)
+}
+
+fn Parsed.redirection(mut p: Parsed, t: syntax.Tree, i: u64, s: str) {
+    let to_nothing = after(part(t, i, s), "0123456789*>").trim().ascii_lower_str() == "$$null"
+    let merge = t.nodes[i].children.any { c => t.nodes[c].kind == "merging_redirection_operator" }
+    if to_nothing || merge { return }
+    p.writes = true
+    for c in t.nodes[i].children { p.powershell(t, c, s) }
+}
+
+fn part(t: syntax.Tree, i: u64, s: str) -> str { s[t.nodes[i].start..t.nodes[i].end].clone() }
+
+fn has_any(s: str, set: str) -> bool {
+    for b in std.bytes.of_str(s) { if has_byte(set, b) { return true } }
+    false
+}
+
+fn has_byte(set: str, x: u8) -> bool {
+    for b in std.bytes.of_str(set) { if b == x { return true } }
+    false
+}
+
+fn bash_word(t: syntax.Tree, i: u64, s: str) -> Option<str> {
+    let raw = part(t, i, s)
+    let kind = t.nodes[i].kind.clone()
+    if kind == "word" && has_any(raw, "$$`{}") { return .None }
+    if kind == "word" || kind == "number" { return .Some(unescape(raw, .None)) }
+    if kind == "raw_string" { return .Some(raw.trim_matches("'").clone()) }
+    if kind == "string" {
+        for c in t.nodes[i].children { if t.nodes[c].kind != "\"" && t.nodes[c].kind != "string_content" { return .None } }
+        let .Some(inner) = inside(raw, "\"") else { return .None }
+        return .Some(unescape(inner, .Some("$$`\"\\")))
+    }
+    if kind != "concatenation" { return .None }
+    let all = ""
+    for c in t.nodes[i].children {
+        let .Some(w) = bash_word(t, c, s) else { return .None }
+        all.push(w)
+    }
+    .Some(all)
+}
+
+fn unescape(s: str, only: Option<str>) -> str {
+    let out: Vec<u8> = []
+    let all = std.bytes.of_str(s)
+    let i: u64 = 0
+    while i < s.len() {
+        let next = if i + 1 < s.len() { all[i + 1] } else { 0u8 }
+        let drops = all[i] == '\\' && i + 1 < s.len() && (if only is .Some(o) { has_byte(o, next) } else { true })
+        if drops {
+            i += 1
+        }
+        out.push(all[i])
+        i += 1
+    }
+    lossy(out.view_of())
+}
+
+fn powershell_word(t: syntax.Tree, i: u64, s: str) -> Option<str> {
+    let raw = part(t, i, s)
+    if raw.len() > 1 && raw.starts_with("-") && digits(raw[1..raw.len()]) { return .Some(raw) }
+    match t.nodes[i].kind {
+        "command_parameter" => {
+            while raw.ends_with(":") { raw = raw[0..(raw.len() - 1)].clone() }
+            .Some(raw)
+        }
+        "generic_token" => if has_any(raw, "$$\"'(){};|&") || raw.starts_with("@") { .None } else { .Some(raw) },
+        "integer_literal" | "real_literal" => .Some(raw),
+        "verbatim_string_characters" => if inside(raw, "'") is .Some(x) { .Some(x.replace("''", "'")) } else { .None },
+        "expandable_string_literal" => {
+            let .Some(x) = inside(raw, "\"") else { return .None }
+            if has_any(x, "$$\"") { .None } else { .Some(x) }
+        }
+        "command_name_expr" | "path_command_name" | "array_literal_expression" | "unary_expression" | "string_literal" => {
+            if t.nodes[i].children.len() != 1 { return .None }
+            powershell_word(t, t.nodes[i].children[0], s)
+        }
+        _ => .None,
+    }
+}
+
+// Has a program, and no quote or block that stays open.
+pub fn Parsed.is_whole(p: Parsed) -> bool { !p.broken && !p.parts.is_empty() }
+
+// The programs that the command starts, as the user wrote them.
+pub fn Parsed.programs(p: Parsed) -> Vec<str> {
+    let out: Vec<str> = []
+    for words in p.parts { if !words.is_empty() { if words[0] is .Some(w) { out.push(w.clone()) } } }
+    out
+}
+
+fn aliases() -> Vec<(str, str)> {
+    [
+        ("ls", "get-childitem"), ("dir", "get-childitem"), ("gci", "get-childitem"), ("cat", "get-content"), ("gc", "get-content"), ("type", "get-content"),
+        ("pwd", "get-location"), ("gl", "get-location"), ("cd", "set-location"), ("sl", "set-location"), ("chdir", "set-location"), ("sls", "select-string"),
+        ("select", "select-object"), ("sort", "sort-object"), ("measure", "measure-object"), ("where", "where-object"), ("?", "where-object"), ("gi", "get-item"),
+        ("echo", "write-output"), ("write", "write-output"), ("diff", "compare-object"), ("compare", "compare-object"), ("rm", "remove-item"), ("del", "remove-item"),
+        ("ri", "remove-item"), ("rd", "remove-item"), ("rmdir", "remove-item"), ("erase", "remove-item"), ("iex", "invoke-expression"), ("icm", "invoke-command"),
+        ("start", "start-process"), ("saps", "start-process"), ("sajb", "start-job"), ("%", "foreach-object"), ("foreach", "foreach-object"), ("sal", "set-alias"),
+        ("nal", "new-alias"), ("cp", "copy-item"), ("copy", "copy-item"), ("mv", "move-item"), ("move", "move-item"), ("curl", "invoke-webrequest"),
+        ("wget", "invoke-webrequest"), ("iwr", "invoke-webrequest"), ("irm", "invoke-restmethod"), ("kill", "stop-process"), ("spps", "stop-process"),
+    ]
+}

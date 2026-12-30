@@ -1,0 +1,48 @@
+// The same cases as the tests in src/config.rs, 2026-12-30.
+namespace app
+
+// Traces: ASK-CLOUD-NOTICE
+test "local addresses are not cloud" {
+    for u in ["http://127.0.0.1:1234/v1", "http://localhost/v1", "http://192.168.1.9:8080", "http://[::1]:80/v1", "http://box.local/v1", "http://172.16.0.1", "http://10.1.2.3/v1"] {
+        assert is_local(u)
+    }
+    for u in ["https://api.openai.com/v1", "http://localhost.evil.com/v1", "http://8.8.8.8/v1", "http://172.32.0.1", "http://10.1.2.3.evil.com", "http://127.0.0.1@evil.com/v1"] {
+        assert !is_local(u)
+    }
+    assert (Profile { command: ["codex"] }).is_cloud()
+}
+
+test "a change keeps all other lines of the settings" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let file = std.path.join_in(std.path.host_flavor(), dir.path(), "config.toml")
+        let start = "# my comment\nlast = \"x.y\"\n\n[profiles.\"x.y\"]\nurl = \"http://h/v1\"  # here\nkey = \"$$K\"\n\n[mcp.m]\ncommand = [\"c\"]\n"
+        save(file, start)?
+        let c = Config.load(file)?
+        assert c.last == .Some("x.y")
+        c.put_profile("co", Profile { command: ["co", "a \"b\""] })?
+        c.set_last("co")?
+        c.save()?
+        let text = std.sys.Fs.read_text(file)?
+        for part in ["# my comment\nlast = \"co\"\n", "url = \"http://h/v1\"  # here\nkey = \"$$K\"\n", "[mcp.m]\ncommand = [\"c\"]\n"] { assert text.contains(part) }
+        let again = Config.load(file)?
+        assert again.last == .Some("co")
+        assert again.find("co") == .Some(Profile { command: ["co", "a \"b\""] })
+        assert again.find("x.y") == .Some(Profile { url: .Some("http://h/v1"), key: .Some("$$K") })
+    }
+}
+
+test "the first settings file" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let file = std.path.join_in(std.path.host_flavor(), dir.path(), "new/config.toml")
+        let c = Config.load(file)?
+        assert c.last.is_none()
+        c.put_profile("claude", Profile { command: ["claude", "-p"] })?
+        c.set_last("claude")?
+        c.save()?
+        assert Config.load(file)?.last == .Some("claude")
+    }
+}

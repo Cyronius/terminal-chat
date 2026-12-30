@@ -1,0 +1,258 @@
+// The settings file. The same fields as src/config.rs, 2026-12-30.
+namespace app
+
+// Either a server (`url` and `model`) or an agent (`command`).
+@derive(Eq, Show)
+pub struct Profile {
+    pub url: Option<str> = .None,
+    pub model: Option<str> = .None,
+    // A key, or `$NAME` for an environment variable.
+    pub key: Option<str> = .None,
+    // Starts the server when it is not running.
+    pub start: Vec<str> = [],
+    pub command: Vec<str> = [],
+}
+
+// Keeps the text of the file, so a change leaves all other lines and comments as they are.
+pub struct Config {
+    priv file: str = "",
+    priv text: str = "",
+    pub last: Option<str> = .None,
+    pub profiles: Vec<(str, Profile)> = [],
+    pub mcp: Vec<(str, Server)> = [],
+    pub model_dirs: Vec<str> = [],
+    // The answer to "start with each window". Without an answer, the wizard asks.
+    pub startup: Option<bool> = .None,
+    // Commands that the agent may never run, such as "git push".
+    pub deny: Vec<str> = [],
+    // Commands that never ask, in every project.
+    pub allow: Vec<str> = [],
+    // `read_only = false` makes commands that only read ask too.
+    pub ask_for_reads: bool = false,
+    // The same as `allow`, for one project folder.
+    pub projects: Vec<(str, Vec<str>)> = [],
+}
+
+fn setting(name: str) -> Option<str> needs { std.sys.Env } {
+    let v = std.sys.Env.var(name) ?? ""
+    if v.is_empty() { .None } else { .Some(v.clone()) }
+}
+
+fn home() -> str needs { std.sys.Env } { std.sys.Env.var(if on_windows() { "USERPROFILE" } else { "HOME" }) ?? "" }
+
+// `own` is a variable with the folder itself. `usual` is the variable of Windows, and `xdg` the one of Linux.
+fn folder_for(own: str, usual: str, xdg: str, below: str) -> str needs { std.sys.Env } {
+    if setting(own) is .Some(d) { return d }
+    if on_windows() { if setting(usual) is .Some(d) { return join(d, "a") } }
+    if setting(xdg) is .Some(d) { return join(d, "a") }
+    join(join(home(), below), "a")
+}
+
+fn config_file() -> str needs { std.sys.Env } { join(folder_for("A_CONFIG_DIR", "APPDATA", "XDG_CONFIG_HOME", ".config"), "config.toml") }
+
+fn data_folder() -> str needs { std.sys.Env } { folder_for("A_DATA_DIR", "LOCALAPPDATA", "XDG_DATA_HOME", ".local/share") }
+
+fn text(v: toml.Value, key: str) -> Option<str> { if v.get_str(key) is .Some(s) { .Some(s.clone()) } else { .None } }
+
+fn words(v: toml.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if v.get_array(key) is .Some(all) {
+        for x in all { if x is .Str { v: s } { out.push(s.clone()) } }
+    }
+    out
+}
+
+pub fn Config.load(file: str) -> Config needs { std.sys.Fs } fails { std.sys.IoError, toml.Error } {
+    let c = Config { file: file.clone() }
+    c.text = try { std.sys.Fs.read_text(file)? } catch {
+        std.sys.IoError { kind, path } => if kind is .NotFound { return c } else { fail std.sys.io(kind, path) },
+        std.Malformed { .. } => fail std.sys.io(.Invalid, file),
+    }
+    let all = toml.parse(c.text)?
+    if all.get_str("last") is .Some(l) { c.last = .Some(l.clone()) }
+    c.model_dirs = words(all, "model_dirs")
+    if all.get("startup") is .Some(x) { if x is .Bool { v: on } { c.startup = .Some(on) } }
+    c.deny = words(all, "deny")
+    c.allow = words(all, "allow")
+    if all.get("read_only") is .Some(x) { c.ask_for_reads = x is .Bool { v: false } }
+    if all.get("projects") is .Some(t) {
+        if t is .Table { entries } { for e in entries { c.projects.push((e.key.clone(), words(t, e.key))) } }
+    }
+    if all.get("mcp") is .Some(t) {
+        if t is .Table { entries } { for e in entries { c.mcp.push((e.key.clone(), server_of(e.value))) } }
+    }
+    c.mcp.sort_by_key { p => p.0.clone() }
+    if all.get("profiles") is .Some(t) {
+        if t is .Table { entries } {
+            for e in entries {
+                let p = Profile { url: text(e.value, "url"), model: text(e.value, "model"), key: text(e.value, "key"), start: words(e.value, "start"), command: words(e.value, "command") }
+                c.profiles.push((e.key.clone(), p))
+            }
+        }
+    }
+    c.profiles.sort_by_key { p => p.0.clone() }
+    c
+}
+
+pub fn Config.find(c: Config, name: str) -> Option<Profile> {
+    for p in c.profiles { if p.0 == name { return .Some(p.1.clone()) } }
+    .None
+}
+
+// Changes only the text here. `save` writes it.
+fn Config.edit(mut c: Config, path: str, value: str) fails { std.sys.IoError } {
+    c.text = toml.set_value(c.text, path, value) catch { _ => fail std.sys.io(.Invalid, c.file) }
+}
+
+// Only the user can read the file, because a key can be in it.
+fn Config.save(c: Config) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    if (get(c.file) ?? "") == c.text { return }
+    let folder = std.path.parent_in(std.path.host_flavor(), c.file) catch { _ => "" }
+    std.sys.Fs.make_dir_all(folder)?
+    let new = "${c.file}.${std.sys.Process.pid()}"
+    drop_file(new)
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(new), .CreateNew, 0x180)?
+    let done: Result<(), std.sys.IoError> = try std.sys.Fs.write_all(fd, std.bytes.of_str(c.text))
+    std.sys.Fs.close_quiet(move fd)
+    done?
+    std.sys.Fs.rename(new, c.file)?
+}
+
+pub fn Config.set_last(mut c: Config, name: str) fails { std.sys.IoError } {
+    c.last = .Some(name.clone())
+    c.edit("last", toml.format_toml_string(name))?
+}
+
+pub fn Config.set_startup(mut c: Config, on: bool) fails { std.sys.IoError } {
+    c.startup = .Some(on)
+    c.edit("startup", "${on}")?
+}
+
+// Turns one MCP server on or off. A server from another agent gets only a link to its settings there.
+pub fn Config.set_mcp(mut c: Config, name: str, from: Option<str>, off: bool) fails { std.sys.IoError } {
+    let path = "mcp.${toml.format_toml_string(name)}"
+    let at = c.mcp.find_index { x => x.0 == name }
+    if at is .Some(i) {
+        if c.mcp[i].1.off == off { return }
+        c.mcp[i].1.off = off
+        c.edit("${path}.off", "${off}")?
+    } else if !off {
+        if from is .Some(f) { c.edit("${path}.from", toml.format_toml_string(f))? }
+        c.mcp.push((name.clone(), Server { from: from.clone() }))
+    }
+}
+
+// Adds an MCP server with its complete settings.
+pub fn Config.add_mcp(mut c: Config, name: str, s: Server) fails { std.sys.IoError } {
+    let path = "mcp.${toml.format_toml_string(name)}"
+    if !s.command.is_empty() { c.edit("${path}.command", list_text(s.command))? }
+    if s.url is .Some(u) { c.edit("${path}.url", toml.format_toml_string(u))? }
+    for v in s.env { c.edit("${path}.env.${toml.format_toml_string(v.0)}", toml.format_toml_string(v.1))? }
+    c.mcp.push((name.clone(), s.clone()))
+}
+
+// Replaces the commands that never ask: those of one project folder, or for None those of every project.
+pub fn Config.set_rules(mut c: Config, project: Option<str>, rules: Vec<str>) fails { std.sys.IoError } {
+    let path = "allow"
+    if project is .Some(p) {
+        path = "projects.${toml.format_toml_string(p)}"
+        c.projects.retain { x => x.0 != p }
+        if !rules.is_empty() { c.projects.push((p.clone(), rules.clone())) }
+    } else { c.allow = rules.clone() }
+    if rules.is_empty() {
+        c.text = toml.delete_path_with(c.text, path, true, toml.Spec.V1_0) catch { _ => fail std.sys.io(.Invalid, c.file) }
+    } else { c.edit(path, list_text(rules))? }
+}
+
+fn list_text(all: Vec<str>) -> str { "[${std.text.join([toml.format_toml_string(w) for w in all], ", ")}]" }
+
+// Writes the profile with this name, also over an old one.
+pub fn Config.put_profile(mut c: Config, name: str, p: Profile) fails { std.sys.IoError } {
+    let path = "profiles.${toml.format_toml_string(name)}"
+    if c.find(name) is .Some(old) {
+        if old == p { return }
+        c.text = toml.delete_path_with(c.text, path, true, toml.Spec.V1_0) catch { _ => fail std.sys.io(.Invalid, c.file) }
+        c.profiles.retain { x => x.0 != name }
+    }
+    let texts: Vec<(str, Option<str>)> = [("url", p.url.clone()), ("model", p.model.clone()), ("key", p.key.clone())]
+    for x in texts { if x.1 is .Some(v) { c.edit("${path}.${x.0}", toml.format_toml_string(v))? } }
+    if !p.start.is_empty() { c.edit("${path}.start", list_text(p.start))? }
+    if !p.command.is_empty() { c.edit("${path}.command", list_text(p.command))? }
+    c.profiles.push((name.clone(), p.clone()))
+}
+
+// Adds the profile under a free name, or finds the same profile again.
+pub fn Config.add(mut c: Config, name: str, p: Profile) -> str fails { std.sys.IoError } {
+    let base = slug(name)
+    let free = base.clone()
+    let n: u64 = 1
+    while (if c.find(free) is .Some(old) { old != p } else { false }) {
+        n += 1
+        free = "${base}-${n}"
+    }
+    c.put_profile(free, p)?
+    free
+}
+
+// "LiquidAI/LFM3-1.7B-Q8_0.gguf" becomes "lfm3-1.7b", which is easy to type after @.
+pub fn slug(name: str) -> str {
+    let parts = name.replace("\\", "/").split("/")
+    let word = parts[parts.len() - 1].lower()
+    while word.ends_with(".gguf") { word = word[0..(word.len() - 5)].clone() }
+    for x in ["_", ":", " ", "@"] { word = word.replace(x, "-") }
+    let kept = [p.clone() for p in word.split("-") if !p.is_empty()]
+    let end = kept.find_index { p => is_quant(p) } ?? kept.len()
+    if end > 0 { kept.truncate(end) }
+    kept.retain { p => !one(p, ["gguf", "it", "instruct", "ud"]) }
+    if kept.is_empty() { "model" } else { std.text.join(kept, "-") }
+}
+
+// The part of a model name that says how small its numbers are, such as "q4".
+fn is_quant(p: str) -> bool {
+    for start in ["iq", "q", "bf", "f"] {
+        if p.starts_with(start) { return p.len() > start.len() && digits(p[start.len()..p.len()]) }
+    }
+    false
+}
+
+pub fn is_local(url: str) -> bool {
+    let at = try { url.find("://")? + 3 } catch { std.NotFound {} => 0u64 }
+    let host = url[at..url.len()].clone()
+    host = host[0..((try { host.find("/")? } catch { std.NotFound {} => host.len() }))].clone()
+    if host.starts_with("[") {
+        let end = try { host.find("]")? } catch { std.NotFound {} => host.len() }
+        return host[1..end] == "::1"
+    }
+    host = host[0..((try { host.find(":")? } catch { std.NotFound {} => host.len() }))].clone()
+    if host == "localhost" || host.ends_with(".local") { return true }
+    let parts = host.split(".")
+    if parts.len() != 4 { return false }
+    let n: Vec<u64> = []
+    for p in parts {
+        let x = std.text.parse_u64(p) catch { _ => return false }
+        if x > 255 { return false }
+        n.push(x)
+    }
+    n[0] == 127 || n[0] == 10 || n[0] == 192 && n[1] == 168 || n[0] == 172 && n[1] >= 16 && n[1] <= 31
+}
+
+pub fn Profile.is_cloud(p: Profile) -> bool { if p.url is .Some(u) { !is_local(u) } else { true } }
+
+// The agents that `a` knows, with a command that only reads.
+fn agents() -> Vec<(str, Vec<str>)> {
+    [
+        ("claude", ["claude", "-p", "--tools", "Read,Grep,Glob", "--strict-mcp-config", "--no-session-persistence"]),
+        ("codex", ["codex", "exec", "--sandbox", "read-only", "--skip-git-repo-check", "--ephemeral", "--color", "never", "-"]),
+        ("opencode", ["opencode", "run", "--agent", "plan"]),
+        ("gemini", ["gemini", "--approval-mode", "plan", "-p", "Answer the question above."]),
+    ]
+}
+
+// For Tab after `a @`.
+fn profile_names() -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    let c = Config.load(config_file()) catch { _ => Config {} }
+    let names = [p.0.clone() for p in c.profiles]
+    for a in agents() { if c.find(a.0).is_none() && which(a.0).is_some() { names.push(a.0.clone()) } }
+    names.sort()
+    names
+}

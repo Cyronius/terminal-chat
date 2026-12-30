@@ -4,6 +4,7 @@ namespace core
 const MAX_OUTPUT: u64 = 3000
 const MAX_TOTAL: u64 = 10_000
 const MAX_ENTRIES: u64 = 60
+const MAX_SAVED: u64 = 1_000_000
 
 pub struct Entry { pub cmd: str, pub exit: Option<i32>, pub output: str }
 
@@ -18,16 +19,26 @@ pub fn is_clear(cmd: str) -> bool {
 
 pub fn Timeline.new() -> Timeline { Timeline {} }
 
-pub fn Timeline.add(mut t: Timeline, move e: Entry) {
+// What happens to the files with the complete outputs, because this package has no access to files.
+@derive(Eq, Show)
+pub enum Change { Nothing, Forget, Save { number: u64, output: str, old: Option<u64> } }
+
+pub fn Timeline.add(mut t: Timeline, move e: Entry) -> Change {
     if is_clear(e.cmd) {
         t.rows.clear()
-        return
+        return .Forget
     }
-    if e.cmd.trim().is_empty() { return }
+    if e.cmd.trim().is_empty() { return .Nothing }
     t.next += 1
     let output = condense(e.output, MAX_OUTPUT)
+    let whole = if e.output.len() > MAX_OUTPUT / 2 { shorten(e.output, MAX_SAVED) } else { "" }
     t.rows.push(Row { number: t.next, entry: Entry { output, ..e } })
-    if t.rows.len() > MAX_ENTRIES { t.rows.drop_front(1) }
+    let old: Option<u64> = .None
+    if t.rows.len() > MAX_ENTRIES {
+        old = .Some(t.rows[0].number)
+        t.rows.drop_front(1)
+    }
+    if whole.is_empty() && old is .None { .Nothing } else { .Save { number: t.next, output: whole, old } }
 }
 
 pub fn Timeline.is_empty(t: Timeline) -> bool { t.rows.is_empty() }
@@ -38,17 +49,21 @@ pub fn Timeline.last(t: Timeline) -> Option<Entry> {
 }
 
 // Old outputs go first. The commands stay, because they are short and show what the user did.
-pub fn Timeline.render(t: Timeline) -> str {
+pub fn Timeline.render(t: Timeline, running: Option<Entry>) -> str {
     let room = MAX_TOTAL
     let parts: Vec<str> = []
-    let count = t.rows.len()
+    let rows = t.rows.clone()
+    if running is .Some(e) {
+        rows.push(Row { number: 0, entry: Entry { cmd: e.cmd.clone(), exit: .None, output: condense(e.output, MAX_OUTPUT) } })
+    }
+    let count = rows.len()
     for back in 0..count {
         let i = count - 1 - back
-        let e = t.rows[i].entry
-        let n = t.rows[i].number
+        let e = rows[i].entry
+        let n = rows[i].number
         let again = false
         for j in (i + 1)..count {
-            if t.rows[j].entry.cmd.trim() == e.cmd.trim() { again = true }
+            if rows[j].entry.cmd.trim() == e.cmd.trim() { again = true }
         }
         let lines = e.output.lines().len()
         let output = if e.output.is_empty() {

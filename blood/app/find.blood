@@ -1,0 +1,390 @@
+// Finds the models and agents of this computer. The same rules as src/find.rs, 2026-12-30.
+namespace app
+
+@derive(Copy, Eq, Show)
+enum Group { Running, Installed, Agent }
+
+@derive(Eq, Show)
+struct Found {
+    group: Group,
+    name: str,
+    note: str,
+    size: u64 = 0,
+    profile: Profile,
+    // LM Studio's own model id is only known after its server starts.
+    lm_studio_file: Option<str> = .None,
+}
+
+struct Results {
+    found: Vec<Found> = [],
+    // Models that nothing on this machine can run.
+    no_runner: u64 = 0,
+}
+
+const SERVERS: [(str, str); 8] = [
+    ("Ollama", "http://127.0.0.1:11434/v1"),
+    ("LM Studio", "http://127.0.0.1:1234/v1"),
+    ("FastFlowLM", "http://127.0.0.1:52625/v1"),
+    ("Lemonade", "http://127.0.0.1:13305/v1"),
+    ("llama.cpp or gufo", "http://127.0.0.1:8080/v1"),
+    ("vLLM", "http://127.0.0.1:8000/v1"),
+    ("Jan", "http://127.0.0.1:1337/v1"),
+    ("Docker", "http://127.0.0.1:12434/engines/v1"),
+]
+
+// Where the model option goes in the command of an agent, and its name.
+fn model_option(name: str) -> (u64, str) {
+    match name { "claude" => (2, "--model"), "gemini" => (1, "-m"), _ => (2, "-m") }
+}
+
+fn agent_profile(name: str, model: Option<str>) -> Option<Profile> {
+    let all = agents()
+    let i = all.find_index { a => a.0 == name } ?? return .None
+    let command = all[i].1.clone()
+    if model is .Some(m) {
+        let (at, flag) = model_option(name)
+        command = all[i].1.slice(0, at)
+        command.push(flag)
+        command.push(m.clone())
+        for w in all[i].1.slice(at, all[i].1.len()) { command.push(w.clone()) }
+    }
+    .Some(Profile { command })
+}
+
+fn agent_models(name: str, mut s: Screen) -> Vec<str> needs { Win, Posix, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Threads, std.sys.Signals, std.sys.FsSys, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } {
+    if name == "claude" { return ["haiku", "sonnet", "opus", "fable"] }
+    let out: Vec<str> = []
+    if name == "codex" {
+        let folder = std.sys.Env.var("CODEX_HOME") ?? join(home(), ".codex")
+        for m in items(item(json_of(get(join(folder, "models_cache.json")) ?? ""), "models")) {
+            if item_text(m, "visibility") == .Some("list") { if item_text(m, "slug") is .Some(t) { out.push(t) } }
+        }
+    } else if name == "opencode" {
+        let path = which("opencode") ?? return out
+        let c = std.sys.command(path)
+        c.args = ["models"]
+        for l in (output(c, 60, mut s) ?? "").lines() {
+            let l = l.trim()
+            if l.contains("/") && !l.contains(" ") { out.push(l) }
+        }
+    }
+    out
+}
+
+// What one of the searches found: the models of a server, or the text of a program.
+struct Heard { at: u64, ids: Vec<str> = [], text: str = "" }
+
+// The search of one thread: an address, or a command that prints a list.
+struct Look { at: u64, url: str = "", command: Vec<str> = [] }
+
+const FLM: u64 = 100
+const GUFO: u64 = 101
+
+fn search(move x: (Look, std.sync.Sink<Heard>)) needs { std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } {
+    let (l, sink) = move x
+    let h = Heard { at: l.at }
+    if l.command.is_empty() {
+        provide { http.TlsNone } { h.ids = served(l.url) }
+    } else {
+        let c = std.sys.command(l.command[0])
+        c.args = l.command.slice(1, l.command.len())
+        c.stderr = .Null
+        c.timeout_ns = 60_000 * MS
+        let done: Result<std.sys.Output, std.sys.IoError> = try std.sys.Process.run_status(c)
+        if done is .Ok(o) { h.text = o.stdout.clone() }
+    }
+    let _ = sink.send(move h)
+    sink.release()
+}
+
+fn served(url: str) -> Vec<str> needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } {
+    let limit = http.ClientTimeout { connect_ms: 600, headers_ms: 600, total_ms: 600, idle_ms: 600 }
+    let r = http.HttpStream.open(http.ClientRequest.get("${url}/models").with_timeout(limit), LOCAL) catch { _ => return [] }
+    let body = r.read_all_text() catch { _ => "" }
+    http.HttpStream.close(move r)
+    ids_of(body)
+}
+
+fn ids_of(body: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for m in items(item(json_of(body), "data")) { if item_text(m, "id") is .Some(t) { out.push(t) } }
+    out
+}
+
+// Asks all servers and programs at the same time.
+fn hear(looks: Vec<Look>, mut s: Screen) -> Vec<Heard> needs { std.sys.Process, std.sys.Stdio, std.sys.Threads, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } {
+    let news: std.sync.Channel<Heard> = std.sync.Channel.unbounded()
+    // Without a sender the channel closes for good, and the first search can end before the next one starts.
+    let open_end = news.sink()
+    let out: Vec<Heard> = []
+    hear_from(looks, 0, 0, news, mut out, mut s)
+    open_end.release()
+    std.sync.Channel.release(move news)
+    out
+}
+
+// Starts the search at `i` and all after it, and then waits for the `started` ones.
+fn hear_from(looks: Vec<Look>, i: u64, started: u64, news: std.sync.Channel<Heard>, mut out: Vec<Heard>, mut s: Screen) needs { std.sys.Process, std.sys.Stdio, std.sys.Threads, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } {
+    if i == looks.len() {
+        while out.len() < started {
+            let got = news.recv_timeout(TICK)
+            match move got {
+                .Ok(h) => out.push(Heard { at: h.at, ids: h.ids.clone(), text: h.text.clone() }),
+                .Err(.Timeout) => s.draw(),
+                .Err(.Closed) => break,
+            }
+        }
+        return
+    }
+    let mine = Look { at: looks[i].at, url: looks[i].url.clone(), command: looks[i].command.clone() }
+    match std.sys.Thread.spawn((move mine, news.sink()), { move x => search(move x) }) {
+        .Ok(t) => {
+            hear_from(looks, i + 1, started + 1, news, mut out, mut s)
+            std.sys.Thread.join(move t)
+        }
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, .. } = move e
+            let (_, sink) = move arg
+            sink.release()
+            hear_from(looks, i + 1, started, news, mut out, mut s)
+        }
+    }
+}
+
+fn everything(extra: Vec<str>, mut s: Screen) -> Results needs { Win, Posix, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Threads, std.sys.Signals, std.sys.FsSys, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } {
+    let r = Results {}
+    let looks: Vec<Look> = []
+    for i in 0..SERVERS.len() { looks.push(Look { at: i, url: SERVERS[i].1 }) }
+    if which("flm") is .Some(p) { looks.push(Look { at: FLM, command: [p, "list", "--filter", "installed", "--json"] }) }
+    if engine("gufo") is .Some(p) { looks.push(Look { at: GUFO, command: [p, "model", "list", "--json"] }) }
+    let flm: Vec<Found> = []
+    for h in hear(looks, mut s) {
+        if h.at == FLM { flm = flm_models(from_brace(h.text), true) } else if h.at == GUFO {
+            for f in gufo_models(json_of(h.text)) { r.found.push(f.clone()) }
+        } else {
+            let (source, url) = (SERVERS[h.at].0.clone(), SERVERS[h.at].1.clone())
+            for id in h.ids {
+                if !is_chat(id) { continue }
+                let p = Profile { url: .Some(url.clone()), model: .Some(id.clone()), start: start_command(source, id) }
+                r.found.push(Found { group: .Running, name: id.clone(), note: source.clone(), profile: p })
+            }
+        }
+    }
+    keep_installed_flm(mut r.found, flm)
+    let home = home()
+    if !is_up_in(r, "LM Studio") { lm_studio(home, which("lms").is_some(), mut r) }
+    if !is_up_in(r, "Ollama") {
+        ollama(setting("OLLAMA_MODELS") ?? join(join(home, ".ollama"), "models"), which("ollama").is_some(), mut r)
+    }
+    let hub = if setting("HF_HUB_CACHE") is .Some(d) { d } else if setting("HF_HOME") is .Some(d) { join(d, "hub") } else { join(join(join(home, ".cache"), "huggingface"), "hub") }
+    let cpp = if setting("LLAMA_CACHE") is .Some(d) { d } else if setting("LOCALAPPDATA") is .Some(d) { join(d, "llama.cpp") } else { join(join(home, ".cache"), "llama.cpp") }
+    let folders: Vec<(str, str)> = [(".models", join(home, ".models")), ("Hugging Face", hub), ("llama.cpp", cpp)]
+    for d in extra { folders.push(("model_dirs", d.clone())) }
+    gguf_folders(folders, mut r)
+    for a in agents() {
+        if which(a.0).is_some() { r.found.push(Found { group: .Agent, name: a.0.clone(), note: "cloud. Sends this session to its provider", profile: Profile { command: a.1.clone() } }) }
+    }
+    r.found.sort_by_key { f => (rank(f.group), f.size, f.name.clone()) }
+    r
+}
+
+fn rank(g: Group) -> u64 { match g { .Running => 0, .Installed => 1, .Agent => 2 } }
+
+fn is_up_in(r: Results, source: str) -> bool { r.found.any { f => f.group is .Running && f.note == source } }
+
+fn from_brace(text: str) -> std.json.Value {
+    let at = try { text.find("{")? } catch { std.NotFound {} => return .Null }
+    json_of(text[at..text.len()])
+}
+
+// A FastFlowLM server lists its whole catalog, also the models that are not installed.
+fn keep_installed_flm(mut found: Vec<Found>, installed: Vec<Found>) {
+    if installed.is_empty() { return }
+    let up = found.any { f => f.group is .Running && f.note == "FastFlowLM" }
+    found.retain { f => !(f.group is .Running && f.note == "FastFlowLM") }
+    for f in installed {
+        let f = f.clone()
+        f.group = if up { .Running } else { .Installed }
+        found.push(f)
+    }
+}
+
+// Lets a profile work again after its server stops.
+fn start_command(source: str, model: str) -> Vec<str> {
+    match source {
+        "Ollama" => ["ollama", "serve"],
+        "LM Studio" => ["lms", "server", "start"],
+        "FastFlowLM" => ["flm", "serve", model.clone(), "--port", "52625"],
+        _ => [],
+    }
+}
+
+fn is_chat(name: str) -> bool {
+    let n = name.lower()
+    for w in ["embed", "bge-", "gte-", "mmproj", "whisper", "clip", "rerank", "audio", "tts", "florence", "minilm", "-asr", "image", "minimax-h3", "yue2"] { if n.contains(w) { return false } }
+    true
+}
+
+// "5.8" for 5,800,000,000 bytes.
+fn gb(size: u64) -> str {
+    let tenths = (size + 50_000_000) / 100_000_000
+    "${tenths / 10}.${tenths % 10}"
+}
+
+fn installed(name: str, source: str, size: u64, url: str, start: Vec<str>) -> Found {
+    let note = if size > 0 { "${source}, ${gb(size)} GB" } else { source.clone() }
+    Found { group: .Installed, name: name.clone(), note, size, profile: Profile { url: .Some(url.clone()), model: .Some(name.clone()), start: start.clone() } }
+}
+
+fn flm_models(v: std.json.Value, installed_ones: bool) -> Vec<Found> {
+    let out: Vec<Found> = []
+    for m in items(item(v, "models")) {
+        if item(m, "installed").as_bool() != .Some(installed_ones) { continue }
+        let .Some(name) = item_text(m, "name") else { continue }
+        if !is_chat(name) || !is_chat(item_text(item(m, "details"), "family") ?? "") { continue }
+        let size = ((item(m, "footprint").as_f64() ?? 0.0) * 1_000_000_000.0).to_u64()
+        out.push(installed(name, "FastFlowLM", size, "http://127.0.0.1:52625/v1", start_command("FastFlowLM", name)))
+    }
+    out
+}
+
+fn gufo_models(v: std.json.Value) -> Vec<Found> {
+    let out: Vec<Found> = []
+    for m in items(item(v, "models")) {
+        let id = item_text(m, "id") ?? ""
+        if item_text(m, "status") != .Some("installed") || id.is_empty() || !is_chat(id) { continue }
+        let parts = id.split("/")
+        let name = parts[parts.len() - 1].clone()
+        while name.ends_with("-loom") { name = name[0..(name.len() - 5)].clone() }
+        let f = installed(name, "gufo", 0, "", [])
+        f.profile = gufo_profile(id)
+        out.push(f)
+    }
+    out
+}
+
+fn gufo_profile(id: str) -> Profile {
+    let port = "${port_for(id)}"
+    let start: Vec<str> = ["gufo", "serve", "--port", port.clone(), "--no-download", "llm", "--model", id.clone(), "--served-model-name", id.clone(), "-c", "32768"]
+    Profile { url: .Some("http://127.0.0.1:${port}/v1"), model: .Some(id.clone()), start }
+}
+
+fn lm_studio(home: str, can_run: bool, mut r: Results) needs { std.sys.Fs } {
+    let own = join(home, ".lmstudio")
+    let dir = item_text(json_of(get(join(own, "settings.json")) ?? ""), "downloadsFolder") ?? join(own, "models")
+    for f in gguf_files(dir) {
+        if !can_run {
+            r.found.push(gguf(f.0, "LM Studio folder", f.1))
+            continue
+        }
+        let found = installed(stem(f.0), "LM Studio", f.1, "http://127.0.0.1:1234/v1", ["lms", "server", "start"])
+        found.lm_studio_file = .Some(below_of(f.0, dir))
+        r.found.push(found)
+    }
+}
+
+// The path of a file inside a folder, with "/" on every system.
+fn below_of(file: str, folder: str) -> str { after(file[folder.len()..file.len()].clone().replace("\\", "/"), "/") }
+
+fn ollama(dir: str, can_run: bool, mut r: Results) needs { std.sys.Fs } {
+    let root = join(dir, "manifests")
+    let files: Vec<str> = []
+    walk(root, 5, mut files)
+    for file in files {
+        let p = below_of(file, root).split("/")
+        if p.len() != 4 { continue }
+        let name = if p[0] != "registry.ollama.ai" { "${p[0]}/${p[1]}/${p[2]}:${p[3]}" } else if p[1] == "library" { "${p[2]}:${p[3]}" } else { "${p[1]}/${p[2]}:${p[3]}" }
+        if !is_chat(name) { continue }
+        if !can_run {
+            r.no_runner += 1
+            continue
+        }
+        let size: u64 = 0
+        for l in items(item(json_of(get(file) ?? ""), "layers")) { size += item(l, "size").as_u64() ?? 0 }
+        r.found.push(installed(name, "Ollama", size, "http://127.0.0.1:11434/v1", ["ollama", "serve"]))
+    }
+}
+
+fn gguf_folders(folders: Vec<(str, str)>, mut r: Results) needs { std.sys.Fs } {
+    for d in folders { for f in gguf_files(d.1) { r.found.push(gguf(f.0, d.0, f.1)) } }
+}
+
+// The wizard downloads llama-server when it is missing.
+fn gguf(file: str, source: str, size: u64) -> Found {
+    let f = installed(stem(file), source, size, "", [])
+    f.profile = gguf_profile(file)
+    f
+}
+
+fn gguf_profile(file: str) -> Profile {
+    let port = "${port_for(file)}"
+    let start: Vec<str> = ["llama-server", "-m", file.clone(), "--host", "127.0.0.1", "--port", port.clone(), "-c", "32768"]
+    // The values that Liquid recommends. With the llama.cpp defaults, these models repeat themselves without end.
+    let name = file.lower()
+    let more: Vec<str> = if name.contains("lfm3") {
+        ["--temp", "0.1", "--top-k", "50", "--repeat-penalty", "1.1"]
+    } else if name.contains("lfm2.5") {
+        ["--temp", "0.2", "--top-k", "80", "--repeat-penalty", "1.05"]
+    } else { [] }
+    for m in more { start.push(m.clone()) }
+    Profile { url: .Some("http://127.0.0.1:${port}/v1"), model: .Some(stem(file)), start }
+}
+
+// The same file always gets the same port, so a second question finds the running server.
+fn port_for(path: str) -> u64 {
+    let h = 0xcbf29ce484222325u64
+    for b in std.bytes.of_str(path) { h = std.u64.wrapping_mul(h ^ b.to_u64(), 0x100000001b3) }
+    18_000 + h % 2000
+}
+
+fn gguf_files(dir: str) -> Vec<(str, u64)> needs { std.sys.Fs } {
+    let files: Vec<str> = []
+    walk(dir, 6, mut files)
+    let out: Vec<(str, u64)> = []
+    for f in files {
+        let name = (std.path.file_name_in(std.path.host_flavor(), f) ?? "").lower()
+        let later_part = name.contains("-of-") && !name.contains("-00001-of-")
+        if name.ends_with(".gguf") && !later_part && is_chat(name) { out.push((f.clone(), size_of(f) ?? 0)) }
+    }
+    out
+}
+
+// Follows links, because Hugging Face snapshots are links to the real files.
+fn size_of(path: str) -> Option<u64> needs { std.sys.Fs } {
+    try {
+        let s = std.sys.Fs.stat(path)?
+        if s.kind is .Symlink { s = std.sys.Fs.stat(std.sys.Fs.resolve(path)?)? }
+        .Some(s.len)
+    } catch { std.sys.IoError { .. } => .None }
+}
+
+fn walk(dir: str, depth: u64, mut files: Vec<str>) needs { std.sys.Fs } {
+    let all = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return }
+    for e in all {
+        let path = join(dir, e.name)
+        if e.kind is .Dir { if depth > 0 { walk(path, depth - 1, mut files) } } else { files.push(path) }
+    }
+}
+
+// Finds the id that LM Studio uses for a file, such as "google/gemma-4-e4b".
+fn match_id(ids: Vec<str>, file: str) -> Option<str> {
+    let parts = file.split("/")
+    let name = letters(parts[parts.len() - 1])
+    let publisher = if parts.len() > 1 { parts[0].lower() } else { "" }
+    let best: Option<(u64, bool, str)> = .None
+    for id in ids {
+        let p = id.split("/")
+        let last = letters(p[p.len() - 1].split("@")[0])
+        if !name.starts_with(last) { continue }
+        let owner = p.len() > 1 && std.text.join(p.slice(0, p.len() - 1), "/").lower() == publisher || p.len() == 1 && publisher.is_empty()
+        let better = if best is .Some(b) { last.len() > b.0 || last.len() == b.0 && (owner || !b.1) } else { true }
+        if better { best = .Some((last.len(), owner, id.clone())) }
+    }
+    if best is .Some(b) { .Some(b.2.clone()) } else { .None }
+}
+
+fn letters(s: str) -> str {
+    let out = ""
+    for c in s.lower().chars() { if std.text.is_alphanumeric(c) { out.push_scalar(c) } }
+    out
+}

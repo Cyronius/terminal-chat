@@ -1,0 +1,598 @@
+// Talks to MCP servers, which are programs or web addresses. The second part of src/mcp.rs, 2026-12-30.
+// Each server starts in its own thread. After that, only the main thread uses it, so Esc always works.
+namespace app
+
+const NEW: str = "2026-07-28"
+const OLD: str = "2025-11-25"
+const START_LIMIT: u64 = 60
+const CALL_LIMIT: u64 = 300
+// Small models fail when they see too many tools.
+const MAX_TOOLS: u64 = 24
+const MAX_TOOL_ABOUT: u64 = 400
+// A limit, so that a server cannot fill the memory.
+const MAX_ANSWER: u64 = 20_000_000
+const STOPPED: str = "the server stopped"
+
+struct McpTool {
+    // The name that the model sees, such as "github__search".
+    full: str,
+    server: str,
+    name: str,
+    about: str,
+    schema: std.json.Value,
+    at: u64,
+}
+
+// The text of a saved permission.
+fn McpTool.rule(t: McpTool) -> str { "${MCP_RULE}${t.server}/${t.name}" }
+
+// Everything that a thread needs to start one server.
+struct Start { name: str, program: str = "", args: Vec<str> = [], env: Vec<str> = [], url: str = "", headers: Vec<(str, str)> = [], folder: str, curl: str = "" }
+
+linear struct Link {
+    start: Start,
+    child: Option<std.sys.IoChild> = .None,
+    rest: Vec<u8> = [],
+    // The session number of an old web server.
+    session: str = "",
+    new: bool = true,
+    next: u64 = 0,
+}
+
+linear struct Opened { link: Link, tools: Vec<std.json.Value>, trouble: str }
+
+linear struct Mcp { links: Vec<Link>, tools: Vec<McpTool> }
+
+fn Mcp.none() -> Mcp { Mcp { links: Vec.new_linear<Link>(), tools: [] } }
+
+// Starts all servers together. One that fails gives a message and does not stop the others.
+fn Mcp.start(servers: Vec<(str, Server)>, home: str, folder: str, mut notes: Vec<str>, mut s: Screen) -> Mcp needs { Win, Posix, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Threads, std.sys.Signals, std.sys.FsSys, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } {
+    let known = if servers.any({ x => x.1.from.is_some() }) { known_servers(home) } else { [] }
+    let starts: Vec<(Start, Vec<str>)> = []
+    for x in servers {
+        if x.1.off { continue }
+        let real: Option<Server> = .None
+        if x.1.from is .Some(from) {
+            for k in known { if k.0 == x.0 && (k.1.from.clone() ?? "") == from { real = .Some(k.1.clone()) } }
+        } else { real = .Some(x.1.clone()) }
+        let got: Result<Start, Trouble> = try start_of(x.0, real, folder)
+        match got {
+            .Ok(p) => starts.push((p.clone(), x.1.tools.clone())),
+            .Err(e) => notes.push("${x.0}: ${e.text}"),
+        }
+    }
+    let m = Mcp.none()
+    open_from(starts, 0, mut m, mut notes, mut s)
+    if m.tools.len() > MAX_TOOLS {
+        notes.push("${m.tools.len()} MCP tools are too many. The model sees the first ${MAX_TOOLS}. Set `tools` for a server in the config file")
+        m.tools.truncate(MAX_TOOLS)
+    }
+    m
+}
+
+// Starts a thread for the server `i`, then those after it, and then waits for its own.
+fn open_from(starts: Vec<(Start, Vec<str>)>, i: u64, mut m: Mcp, mut notes: Vec<str>, mut s: Screen) needs { Win, Posix, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Threads, std.sys.Signals, std.sys.FsSys, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } {
+    if i == starts.len() { return }
+    match std.sys.Thread.spawn(starts[i].0.clone(), { move x => open_link(move x) }) {
+        .Ok(t) => {
+            // The order of the tools is the order of the names, so the first server goes in first.
+            let later: Vec<str> = []
+            let rest = Mcp.none()
+            open_from(starts, i + 1, mut rest, mut later, mut s)
+            while !t.is_finished() {
+                s.draw()
+                std.time.sleep(std.time.millis(20))
+            }
+            m.add(std.sys.Thread.join(move t), starts[i].0.name, starts[i].1, mut notes)
+            m.take(move rest)
+            for n in later { notes.push(n.clone()) }
+        }
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { .. } = move e
+            notes.push("${starts[i].0.name}: the system has no more threads")
+            open_from(starts, i + 1, mut m, mut notes, mut s)
+        }
+    }
+}
+
+fn Mcp.take(mut m: Mcp, move other: Mcp) {
+    let Mcp { links, tools } = move other
+    let from = m.links.len_linear()
+    for t in tools {
+        let x = t.clone()
+        x.at += from
+        m.add_tool(x)
+    }
+    Vec.drain_with(move links) { move l => m.links.push_linear(move l) }
+}
+
+// Two tools with the same short name would make a permission unclear.
+fn Mcp.add_tool(mut m: Mcp, move t: McpTool) { if !(m.tools.any { x => x.full == t.full }) { m.tools.push(move t) } }
+
+fn Mcp.add(mut m: Mcp, move o: Opened, server: str, only: Vec<str>, mut notes: Vec<str>) needs { std.sys.Process } {
+    let Opened { link, tools, trouble } = move o
+    if !trouble.is_empty() {
+        notes.push("${server}: ${trouble}")
+        Link.close(move link)
+        return
+    }
+    let at = m.links.len_linear()
+    for t in tools {
+        let name = item_text(t, "name") ?? ""
+        let schema = item(t, "inputSchema")
+        let headers: Result<Vec<(str, str)>, Trouble> = try headers_for(schema, std.json.Value.Null)
+        if name.is_empty() || !only.is_empty() && !only.contains(name) || headers is .Err(_) { continue }
+        let full = first_chars("${tool_name(server)}__${tool_name(name)}", 64)
+        let about = first_chars(item_text(t, "description") ?? item_text(t, "title") ?? "", MAX_TOOL_ABOUT)
+        let clean = if schema.is_object() { object_of([p.clone() for p in members(schema) if p.0 != "$$schema"]) } else { json_of("{\"type\":\"object\",\"properties\":{}}") }
+        m.add_tool(McpTool { full, server: server.clone(), name, about, schema: clean, at })
+    }
+    m.links.push_linear(move link)
+}
+
+fn tool_name(s: str) -> str {
+    let out = ""
+    for c in s.chars() { if c < 128 && has_only(std.text.from_scalar(c), "-") { out.push_scalar(c) } else { out.push("_") } }
+    out
+}
+
+fn Mcp.close(move m: Mcp) needs { std.sys.Process } {
+    let Mcp { links, .. } = move m
+    Vec.drain_with(move links) { move l => Link.close(move l) }
+}
+
+fn Mcp.call(mut m: Mcp, t: McpTool, args: std.json.Value, mut s: Screen) -> str needs { Win, Posix, std.os.Libc, std.sys.Process, std.sys.Stdio } fails { Trouble } {
+    let headers = headers_for(t.schema, args)?
+    let state = ""
+    for _ in 0..4u64 {
+        let params = "\"name\":${json(t.name)},\"arguments\":${if args.is_null() { "{}" } else { args.encode() }}${state}"
+        let v = m.use_tool(t, params, headers, mut s)?
+        if (item_text(v, "resultType") ?? "") != "input_required" { return text_of(v)? }
+        let next = item(v, "requestState")
+        if !members(item(v, "inputRequests")).is_empty() || next.is_null() { break }
+        state = ",\"requestState\":${next.encode()}"
+    }
+    fail trouble("this tool wants to ask the user something, and `a` cannot do that")
+}
+
+// The link leaves the list for the call, because a list of linear values cannot lend one for a change.
+fn Mcp.use_tool(mut m: Mcp, t: McpTool, params: str, headers: Vec<(str, str)>, mut s: Screen) -> std.json.Value needs { Win, Posix, std.os.Libc, std.sys.Process, std.sys.Stdio } fails { Trouble } {
+    let last = less(m.links.len_linear(), 1)
+    m.links.swap(t.at, last)
+    let l = m.links.pop_linear() catch { std.NotFound {} => fail trouble(STOPPED) }
+    let r: Result<std.json.Value, Trouble> = try l.request("tools/call", params, t.name, headers, mut s, CALL_LIMIT)
+    m.links.push_linear(move l)
+    m.links.swap(t.at, last)
+    r?
+}
+
+fn text_of(r: std.json.Value) -> str fails { Trouble } {
+    let parts: Vec<str> = []
+    for c in items(item(r, "content")) {
+        let kind = item_text(c, "type") ?? "unknown content"
+        parts.push(match kind {
+            "text" => item_text(c, "text") ?? "",
+            "resource" => item_text(item(c, "resource"), "text") ?? "[a file that is not text]",
+            "resource_link" => item_text(c, "uri") ?? "",
+            _ => "[${kind}]",
+        })
+    }
+    let text = std.text.join(parts, "\n")
+    let data = item(r, "structuredContent")
+    if text.is_empty() && !data.is_null() { text = data.encode() }
+    if item(r, "isError").as_bool() ?? false { fail trouble(text) }
+    if text.is_empty() { "done" } else { text }
+}
+
+// A tool can ask for some arguments as HTTP headers too.
+fn headers_for(schema: std.json.Value, args: std.json.Value) -> Vec<(str, str)> fails { Trouble } {
+    let out: Vec<(str, str)> = []
+    for p in members(item(schema, "properties")) {
+        let given = item(p.1, "x-mcp-header")
+        if given.is_null() { continue }
+        let word = given.as_str() ?? ""
+        if word.is_empty() || !has_only(word, "-_") { fail trouble("a header name is not valid") }
+        let name = "Mcp-Param-${word}"
+        if (out.any { h => h.0.lower() == name.lower() }) { fail trouble("a header name occurs twice") }
+        let v = item(args, p.0)
+        // The tool list needs only the check of the names.
+        if v.is_null() { if args.is_null() { out.push((name, "")) }; continue }
+        out.push((name, if v.as_str() is .Some(t) { header_value(t) } else { v.encode() }))
+    }
+    out
+}
+
+fn header_value(s: str) -> str {
+    let plain = s.trim() == s && !s.starts_with("=?")
+    for b in std.bytes.of_str(s) { if b < 32 || b > 126 { plain = false } }
+    if plain { s.clone() } else { "=?base64?${std.enc.base64_str(std.bytes.of_str(s), .Standard)}?=" }
+}
+
+// "$NAME" and "${NAME}" become the value of the environment variable.
+fn filled(text: str) -> str needs { std.sys.Env } fails { Trouble } {
+    if text.starts_with("$$") && text.len() > 1 && has_only(text[1..text.len()], "_") { return variable(text[1..text.len()], .None)? }
+    let out = ""
+    let rest = text.clone()
+    while true {
+        let at = rest.find("$${") catch { std.NotFound {} => break }
+        let end = rest.find_from("}", at) catch { std.NotFound {} => fail trouble("a } is missing") }
+        let inner = rest[(at + 2)..end].clone()
+        let name = before(inner, ":-")
+        out.push(rest[0..at])
+        out.push(variable(name, if name.len() < inner.len() { .Some(inner[(name.len() + 2)..inner.len()].clone()) } else { .None })?)
+        rest = rest[(end + 1)..rest.len()].clone()
+    }
+    out.push(rest)
+    out
+}
+
+fn variable(name: str, usual: Option<str>) -> str needs { std.sys.Env } fails { Trouble } {
+    if std.sys.Env.var(name) is .Some(v) { return v.clone() }
+    if usual is .Some(u) { return u.clone() }
+    fail trouble("the environment variable ${name} is not set")
+}
+
+fn start_of(name: str, server: Option<Server>, folder: str) -> Start needs { std.sys.Fs, std.sys.Env } fails { Trouble } {
+    let .Some(s) = server else { fail trouble("its settings are gone") }
+    let out = Start { name: name.clone(), folder: folder.clone() }
+    if s.url is .Some(u) {
+        out.url = filled(u)?
+        out.curl = curl()?
+        for h in s.headers { out.headers.push((h.0.clone(), filled(h.1)?)) }
+        return out
+    }
+    if s.command.is_empty() { fail trouble("the server has no command") }
+    let .Some(path) = which(s.command[0]) else { fail trouble("${s.command[0]} is not installed") }
+    out.program = path
+    out.args = s.command.slice(1, s.command.len())
+    let more: Vec<(str, str)> = []
+    for v in s.env { more.push((v.0.clone(), filled(v.1)?)) }
+    out.env = with_env(more)
+    out
+}
+
+fn Link.new(x: Start) -> Link { Link { start: x.clone() } }
+
+fn Link.close(move l: Link) needs { std.sys.Process } {
+    let Link { child, .. } = move l
+    if move child is .Some(c) { std.sys.IoChild.abort(move c) }
+}
+
+// Starts the program of the server, or starts it again.
+fn Link.launch(mut l: Link) needs { std.sys.Process } fails { Trouble } {
+    if std.mem.replace(mut l.child, .None) is .Some(old) { std.sys.IoChild.abort(move old) }
+    l.rest = []
+    if l.start.program.is_empty() { return }
+    let c = own_command(l.start.program, l.start.args)
+    c.cwd = l.start.folder.clone()
+    c.env = .Some(l.start.env.clone())
+    // Its own group, so Ctrl+C for `a` does not stop the server.
+    let options = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true }
+    let new = std.sys.spawn_io(c, options) catch { e => fail trouble("cannot start ${l.start.program}: ${e}") }
+    l.keep(move new)
+}
+
+fn Link.keep(mut l: Link, move c: std.sys.IoChild) needs { std.sys.Process } {
+    if std.mem.replace(mut l.child, .Some(move c)) is .Some(old) { std.sys.IoChild.abort(move old) }
+}
+
+// A thread runs this. It has no screen, so nobody can stop it, but it has a time limit.
+fn open_link(move x: Start) -> Opened needs { std.sys.Process } {
+    let l = Link.new(x)
+    let got: Result<Vec<std.json.Value>, Trouble> = try l.greet()
+    match got {
+        .Ok(tools) => Opened { link: move l, tools: tools.clone(), trouble: "" },
+        .Err(e) => Opened { link: move l, tools: [], trouble: e.text.clone() },
+    }
+}
+
+fn Link.greet(mut l: Link) -> Vec<std.json.Value> needs { std.sys.Process } fails { Trouble } {
+    l.launch()?
+    let web = !l.start.url.is_empty()
+    // An old server gives an error, or no answer at all.
+    let first: Result<std.json.Value, Trouble> = try l.ask("server/discover", "", if web { START_LIMIT } else { 8 })
+    if first is .Err(e) {
+        // Some old servers stop when the first message is not `initialize`.
+        if e.text == STOPPED { l.launch()? }
+        l.new = false
+        let hello = "\"protocolVersion\":\"${OLD}\",\"capabilities\":{\"roots\":{}},\"clientInfo\":${CLIENT}"
+        let second: Result<std.json.Value, Trouble> = try l.ask("initialize", hello, START_LIMIT)
+        if second is .Err(x) { fail if e.text.contains("login") { e.clone() } else { x.clone() } }
+        l.tell("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}")?
+    }
+    let tools: Vec<std.json.Value> = []
+    let more = ""
+    for _ in 0..10u64 {
+        let r = l.ask("tools/list", more, START_LIMIT)?
+        for t in items(item(r, "tools")) { tools.push(t.clone()) }
+        let cursor = item(r, "nextCursor")
+        if cursor.is_null() { break }
+        more = "\"cursor\":${cursor.encode()}"
+    }
+    tools
+}
+
+const CLIENT: str = "{\"name\":\"a\",\"version\":\"0.1.4\"}"
+
+// The message of one request, with its number.
+fn Link.message(mut l: Link, method: str, params: str) -> str {
+    l.next += 1
+    let meta = if l.new { "\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"${NEW}\",\"io.modelcontextprotocol/clientInfo\":${CLIENT},\"io.modelcontextprotocol/clientCapabilities\":{}}" } else { "" }
+    let gap = if meta.is_empty() || params.is_empty() { "" } else { "," }
+    "{\"jsonrpc\":\"2.0\",\"id\":${l.next},\"method\":${json(method)},\"params\":{${params}${gap}${meta}}}"
+}
+
+fn result_of(answer: std.json.Value) -> std.json.Value fails { Trouble } {
+    let e = item(answer, "error")
+    if !e.is_null() { fail trouble(item_text(e, "message") ?? "the server gave an error") }
+    item(answer, "result")
+}
+
+// A request without a screen.
+fn Link.ask(mut l: Link, method: str, params: str, seconds: u64) -> std.json.Value needs { std.sys.Process } fails { Trouble } {
+    let m = l.message(method, params)
+    result_of(l.answer(m, method, "", [], seconds, { => false })?)?
+}
+
+fn Link.request(mut l: Link, method: str, params: str, tool: str, headers: Vec<(str, str)>, mut s: Screen, seconds: u64) -> std.json.Value needs { Win, Posix, std.os.Libc, std.sys.Process, std.sys.Stdio } fails { Trouble } {
+    let m = l.message(method, params)
+    let v = l.answer(m, method, tool, headers, seconds, { =>
+        s.draw()
+        s.stopped()
+    })?
+    result_of(v)?
+}
+
+fn Link.answer(mut l: Link, message: str, method: str, tool: str, headers: Vec<(str, str)>, seconds: u64, stopped: || -> bool) -> std.json.Value needs { std.sys.Process } fails { Trouble } {
+    if l.start.url.is_empty() { l.program_answer(message, seconds, stopped)? } else { l.web_answer(message, method, tool, headers, seconds, stopped)? }
+}
+
+// Sends a message that gets no answer.
+fn Link.tell(mut l: Link, message: str) needs { std.sys.Process } fails { Trouble } {
+    if !l.start.url.is_empty() {
+        let _ = l.web_answer(message, "", "", [], 20, { => false })?
+        return
+    }
+    let sent = false
+    match std.mem.replace(mut l.child, .None) {
+        .Some(c) => {
+            let done: Result<(), std.sys.IoError> = try std.sys.IoChild.write_all(mut c, std.bytes.of_str("${message}\n"))
+            sent = done is .Ok(_)
+            l.keep(move c)
+        }
+        .None => {}
+    }
+    if !sent { fail trouble(STOPPED) }
+}
+
+fn Link.program_answer(mut l: Link, message: str, seconds: u64, stopped: || -> bool) -> std.json.Value needs { std.sys.Process } fails { Trouble } {
+    l.tell(message)?
+    let id = l.next
+    let began = std.perf.now_ns()
+    while true {
+        for line in l.lines(50 * MS)? {
+            // Some servers print other text too.
+            let v = json_of(line)
+            let asks = !item(v, "method").is_null()
+            if !asks && item(v, "id").as_u64() is .Some(n) { if n == id { return v } }
+            // Old servers can ask us something while they work.
+            if asks && !item(v, "id").is_null() { l.tell(answer_for(v, l.start.folder))? }
+        }
+        let stop = stopped()
+        if stop || std.perf.now_ns() - began > seconds * 1000 * MS {
+            let _ = try l.tell("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":${id}}}")
+            fail trouble(if stop { "stopped by the user" } else { "no answer after ${seconds} seconds" })
+        }
+    }
+    fail trouble(STOPPED)
+}
+
+// The complete lines that the program wrote until now.
+fn Link.lines(mut l: Link, wait: u64) -> Vec<str> needs { std.sys.Process } fails { Trouble } {
+    let buf = std.bytes.Bytes.new()
+    let open = false
+    match std.mem.replace(mut l.child, .None) {
+        .Some(c) => {
+            open = more_output(mut c, mut buf, wait)
+            l.keep(move c)
+        }
+        .None => {}
+    }
+    if !open { fail trouble(STOPPED) }
+    l.rest.push_bytes(buf.view_of())
+    if l.rest.len() > MAX_ANSWER { fail trouble("the answer of the server is too long") }
+    let out: Vec<str> = []
+    let from: u64 = 0
+    // Only the new part can have the end of a line.
+    for i in (l.rest.len() - buf.len())..l.rest.len() {
+        if l.rest[i] != 10 { continue }
+        out.push(lossy(l.rest.slice(from, i)))
+        from = i + 1
+    }
+    l.rest = l.rest.slice(from, l.rest.len())
+    out
+}
+
+fn answer_for(m: std.json.Value, folder: str) -> str {
+    let id = item(m, "id").encode()
+    let method = item_text(m, "method") ?? ""
+    if method == "ping" { return "{\"jsonrpc\":\"2.0\",\"id\":${id},\"result\":{}}" }
+    if method == "roots/list" {
+        let path = after(folder.replace("\\", "/").replace("%", "%25").replace(" ", "%20").replace("#", "%23"), "/")
+        return "{\"jsonrpc\":\"2.0\",\"id\":${id},\"result\":{\"roots\":[{\"uri\":${json("file:///${path}")}}]}}"
+    }
+    "{\"jsonrpc\":\"2.0\",\"id\":${id},\"error\":{\"code\":-32601,\"message\":\"not supported\"}}"
+}
+
+// curl gets everything through its input, because other programs can see the arguments of a process, and one header is often a key.
+fn Link.web_answer(mut l: Link, message: str, method: str, tool: str, extra: Vec<(str, str)>, seconds: u64, stopped: || -> bool) -> std.json.Value needs { std.sys.Process } fails { Trouble } {
+    let c = std.sys.command(l.start.curl)
+    c.args = ["-q", "-sSNi", "--connect-timeout", "10", "--max-time", "${seconds}", "--proto", "=http,https", "-K", "-"]
+    let all = "url = \"${quoted(l.start.url)}\"\n"
+    // An empty Expect, so that curl sends a long message at once.
+    let headers: Vec<(str, str)> = [("Accept", "application/json, text/event-stream"), ("Content-Type", "application/json"), ("Expect", "")]
+    if method != "initialize" { headers.push(("MCP-Protocol-Version", if l.new { NEW } else { OLD })) }
+    for h in l.start.headers { headers.push((h.0.clone(), h.1.clone())) }
+    if l.new && !method.is_empty() {
+        headers.push(("Mcp-Method", method.clone()))
+        if !tool.is_empty() { headers.push(("Mcp-Name", header_value(tool))) }
+        for h in extra { headers.push((h.0.clone(), h.1.clone())) }
+    }
+    if !l.session.is_empty() { headers.push(("Mcp-Session-Id", l.session.clone())) }
+    for h in headers {
+        if has_any("${h.0}${h.1}", "\r\n") { fail trouble("a header has a line end") }
+        all.push("header = \"${quoted(h.0)}:${if h.1.is_empty() { "" } else { " ${quoted(h.1)}" }}\"\n")
+    }
+    all.push("data-binary = \"${quoted(message)}\"\n")
+    let child = std.sys.spawn_io(c, std.sys.SpawnOptions.piped()) catch { e => fail trouble("cannot start curl: ${e}") }
+    let _ = try child.write_all(std.bytes.of_str(all))
+    child.close_stdin()
+    let w = Web { id: l.next, silent: method.is_empty() }
+    let stop = false
+    while !w.done && !stop {
+        let buf = std.bytes.Bytes.new()
+        let open = more_output(mut child, mut buf, 50 * MS)
+        w.feed(buf.view_of())
+        if !open { break }
+        stop = stopped()
+    }
+    let errors = ""
+    if w.done || stop { std.sys.IoChild.abort(move child) } else {
+        let end: Result<std.sys.Output, std.sys.IoError> = try std.sys.IoChild.close(move child)
+        if end is .Ok(x) { errors = x.stderr.trim() }
+        w.finish()
+    }
+    if stop { fail trouble("stopped by the user") }
+    if !w.session.is_empty() { l.session = w.session.clone() }
+    if w.status == 0 { fail trouble("cannot reach the server: ${errors}") }
+    if w.status == 401 || w.status == 403 { fail trouble("the server needs a login. `a` supports only a key in a header") }
+    if w.status >= 300 {
+        let e = item(json_of(lossy(w.body.view_of())), "error")
+        fail trouble("the server refused the request (${w.status}): ${item_text(e, "message") ?? "no reason given"}")
+    }
+    if w.silent { return std.json.Value.Null }
+    let .Some(v) = w.answer else { fail trouble("the answer of the server is not complete") }
+    v
+}
+
+// Reads the output of curl: the headers, and then one JSON text or a stream of events.
+struct Web {
+    id: u64,
+    silent: bool = false,
+    status: u64 = 0,
+    session: str = "",
+    events: bool = false,
+    in_body: bool = false,
+    body: Vec<u8> = [],
+    data: str = "",
+    size: u64 = 0,
+    answer: Option<std.json.Value> = .None,
+    done: bool = false,
+}
+
+fn Web.feed(mut w: Web, bytes: [u8]) {
+    w.size += bytes.len()
+    if w.size > MAX_ANSWER { w.done = true }
+    let start = w.body.len()
+    w.body.push_bytes(bytes)
+    if w.in_body && !w.events { return }
+    let from: u64 = 0
+    for i in start..w.body.len() {
+        if w.body[i] != 10 { continue }
+        let line = lossy(w.body.slice(from, i)).trim_end()
+        from = i + 1
+        w.line(line)
+        if w.done || w.in_body && !w.events { break }
+    }
+    w.body = w.body.slice(from, w.body.len())
+}
+
+fn Web.line(mut w: Web, line: str) {
+    if !w.in_body {
+        let name = before(line, ":").lower()
+        let value = if name.len() < line.len() { line[(name.len() + 1)..line.len()].trim() } else { "" }
+        if line.starts_with("HTTP/") {
+            let parts = line.split(" ")
+            w.status = if parts.len() > 1 { std.text.parse_u64(parts[1]) catch { _ => 0u64 } } else { 0 }
+        }
+        if name == "mcp-session-id" { w.session = value.clone() }
+        if name == "content-type" { w.events = before(value, ";").trim().lower() == "text/event-stream" }
+        // A status such as 100 comes before the real answer.
+        if line.is_empty() && w.status >= 200 {
+            w.in_body = true
+            if w.status >= 300 { w.events = false }
+            if w.silent && w.status < 300 { w.done = true }
+        }
+        return
+    }
+    if line.starts_with("data:") {
+        let d = line[5..line.len()].clone()
+        w.data.push(if d.starts_with(" ") { d[1..d.len()].clone() } else { d })
+        w.data.push("\n")
+    } else if line.is_empty() {
+        w.take(std.mem.take(mut w.data))
+    }
+}
+
+fn Web.take(mut w: Web, text: str) {
+    let v = json_of(text)
+    let n = item(v, "id").as_u64() ?? 0
+    if n == w.id && item(v, "method").is_null() {
+        w.answer = .Some(v)
+        w.done = true
+    }
+}
+
+fn Web.finish(mut w: Web) {
+    if w.events { w.take(std.mem.take(mut w.data)) } else if w.in_body {
+        let v = json_of(lossy(w.body.view_of()))
+        if !v.is_null() { w.answer = .Some(v) }
+    }
+}
+
+const USAGE: str = "use `a --add-mcp <name> <command or address>`"
+
+// "name KEY=x program args" or "name https://address".
+fn server_from(words: Vec<str>) -> (str, Server) fails { Trouble } {
+    if words.is_empty() { fail trouble(USAGE) }
+    if !good_name(words[0]) { fail trouble("the name can have only letters, numbers, - and _. ${USAGE}") }
+    let s = Server {}
+    let at: u64 = 1
+    while at < words.len() {
+        let key = before(words[at], "=")
+        if key.is_empty() || key.len() == words[at].len() || !has_only(key, "_") { break }
+        s.env.push((key.clone(), words[at][(key.len() + 1)..words[at].len()].clone()))
+        at += 1
+    }
+    let command = words.slice(at, words.len())
+    if command.is_empty() { fail trouble(USAGE) }
+    if command[0].starts_with("https://") || command[0].starts_with("http://") {
+        if command.len() > 1 || !s.env.is_empty() { fail trouble("an address cannot have more words after it. ${USAGE}") }
+        s.url = .Some(command[0].clone())
+    } else { s.command = command }
+    (words[0].clone(), s)
+}
+
+// Splits at spaces, but keeps text in quotes together. A backslash is part of a Windows path.
+fn split_words(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let word: Option<str> = .None
+    let quote = std.text.Char(0)
+    for c in text.chars() {
+        if quote != 0 && c == quote {
+            quote = std.text.Char(0)
+        } else if quote == 0 && (c == '"' || c == '\'') {
+            quote = c
+            word = .Some(word ?? "")
+        } else if quote == 0 && std.text.is_whitespace(c) {
+            if word is .Some(w) { out.push(w.clone()) }
+            word = .None
+        } else {
+            let w = word ?? ""
+            w.push_scalar(c)
+            word = .Some(w)
+        }
+    }
+    if word is .Some(w) { out.push(w.clone()) }
+    out
+}

@@ -1,0 +1,317 @@
+// The window of the user: its keys, its size, its text, and the programs around this one, 2026-12-30.
+namespace app
+
+shareable extern service Posix {
+    @target(os: "linux", os: "macos")
+    fn tcgetattr(fd: i32, @ptr mut t: [u64]) -> i32 = "tcgetattr";
+    @target(os: "linux", os: "macos")
+    fn tcsetattr(fd: i32, how: i32, @ptr t: [u64]) -> i32 = "tcsetattr";
+    @target(os: "linux", os: "macos")
+    fn cfmakeraw(@ptr mut t: [u64]) = "cfmakeraw";
+    @target(os: "linux", os: "macos")
+    fn isatty(fd: i32) -> i32 = "isatty";
+    @target(os: "linux", os: "macos")
+    fn getppid() -> i32 = "getppid";
+    @target(os: "linux", os: "macos")
+    fn getsid(pid: i32) -> i32 = "getsid";
+    @target(os: "linux", os: "macos")
+    fn waitid(kind: i32, id: u32, @ptr mut info: [u64], options: i32) -> i32 = "waitid";
+    @target(os: "linux", os: "macos")
+    fn chdir(@ptr path: [u8]) -> i32 = "chdir";
+    @target(os: "linux", os: "macos")
+    fn poll(@ptr mut files: [u64], count: u64, ms: i32) -> i32 = "poll";
+}
+
+const INPUT: u32 = 0xffff_fff6
+const OUTPUT: u32 = 0xffff_fff5
+const ERRORS: u32 = 0xffff_fff4
+
+fn is_terminal() -> bool needs { Win, Posix } {
+    if std.os.target() is .Windows {
+        let mode: u32 = 0
+        return Win.get_mode(Win.std_handle(INPUT), mut mode) != 0 && Win.get_mode(Win.std_handle(OUTPUT), mut mode) != 0
+    }
+    Posix.isatty(0) == 1 && Posix.isatty(1) == 1
+}
+
+// Whether a standard stream (0, 1 or 2) is a terminal.
+fn shows(stream: i32) -> bool needs { Win, Posix } {
+    if std.os.target() is .Windows {
+        let mode: u32 = 0
+        return Win.get_mode(Win.std_handle(if stream == 0 { INPUT } else if stream == 1 { OUTPUT } else { ERRORS }), mut mode) != 0
+    }
+    Posix.isatty(stream) == 1
+}
+
+fn window_size() -> Size needs { Win, std.os.Libc } {
+    if std.os.target() is .Windows {
+        let info: Vec<u16> = Vec.filled(12, 0u16)
+        let ok = {
+            let all: [u16] = info.slice_mut(0, 12)
+            Win.screen_info(Win.std_handle(OUTPUT), mut all)
+        }
+        if ok == 0 { return Size { rows: 24, cols: 80 } }
+        // CONSOLE_SCREEN_BUFFER_INFO: left, top, right and bottom of the window are the numbers 5 to 8.
+        return Size { rows: info[8] - info[6] + 1, cols: info[7] - info[5] + 1 }
+    }
+    let s = std.os.term_winsize(1) catch { std.os.Errno { .. } => return Size { rows: 24, cols: 80 } }
+    if s.rows == 0 || s.cols == 0 { Size { rows: 24, cols: 80 } } else { Size { rows: s.rows, cols: s.cols } }
+}
+
+fn show(bytes: [u8]) needs { Win, std.sys.Stdio } {
+    if std.os.target() is .Windows {
+        write_all(Win.std_handle(OUTPUT), bytes)
+    } else {
+        let _ = try std.sys.Stdio.write_out(bytes)
+    }
+}
+
+// The settings of the window before this program changed them.
+pub struct Raw { priv modes: Vec<u64> }
+
+fn raw_on() -> Option<Raw> needs { Win, Posix } {
+    if std.os.target() is .Windows {
+        let (i, o) = (Win.std_handle(INPUT), Win.std_handle(OUTPUT))
+        let (im, om) = (0u32, 0u32)
+        if Win.get_mode(i, mut im) == 0 || Win.get_mode(o, mut om) == 0 { return .None }
+        let old: Vec<u64> = [im.to_u64(), om.to_u64(), Win.input_page().to_u64(), Win.output_page().to_u64()]
+        let _ = Win.set_input_page(65001)
+        let _ = Win.set_output_page(65001)
+        // Terminal sequences for keys, and for output also no line change by itself.
+        if Win.set_mode(i, 0x200) == 0 || Win.set_mode(o, om | 0xd) == 0 { return .None }
+        return .Some(Raw { modes: old })
+    }
+    let t: Vec<u64> = Vec.filled(16, 0u64)
+    let ok = {
+        let all: [u64] = t.slice_mut(0, 16)
+        Posix.tcgetattr(0, mut all)
+    }
+    if ok != 0 { return .None }
+    let old = t.clone()
+    {
+        let all: [u64] = t.slice_mut(0, 16)
+        Posix.cfmakeraw(mut all)
+    }
+    if Posix.tcsetattr(0, 0, t.view_of()) != 0 { return .None }
+    .Some(Raw { modes: move old })
+}
+
+// Gives single keys, but the output stays as it is, because other text appears at the same time.
+fn watch_on() -> Option<Raw> needs { Win, Posix } {
+    if std.os.target() is .Windows {
+        let old = raw_on() ?? return .None
+        raw_off(old)
+        // Without terminal sequences, an arrow key does not look like Esc.
+        if Win.set_mode(Win.std_handle(INPUT), 0) == 0 { return .None }
+        return .Some(old)
+    }
+    let old = raw_on() ?? return .None
+    let t: Vec<u64> = Vec.filled(16, 0u64)
+    {
+        let all: [u64] = t.slice_mut(0, 16)
+        let _ = Posix.tcgetattr(0, mut all)
+    }
+    // The output flags: the second number, which has 32 bits on Linux and 64 bits on macOS.
+    if std.os.target() is .MacOs { t[1] = old.modes[1] } else { t[0] = t[0] & 0xffff_ffff | old.modes[0] & 0xffff_ffff_0000_0000 }
+    let _ = Posix.tcsetattr(0, 0, t.view_of())
+    .Some(old)
+}
+
+// Looks for Esc or Ctrl+C without a wait, and forgets all other keys.
+fn stop_key() -> bool needs { Win, Posix, std.os.Libc } {
+    if std.os.target() is .Windows {
+        let input = Win.std_handle(INPUT)
+        let found = false
+        while true {
+            let count: u32 = 0
+            if Win.waiting_events(input, mut count) == 0 || count == 0 { return found }
+            // INPUT_RECORD: the kind, "is down", the key in the upper half of the third number, the character in that of the fourth.
+            let e: Vec<u32> = Vec.filled(5, 0u32)
+            let got: u32 = 0
+            let ok = {
+                let all: [u32] = e.slice_mut(0, 5)
+                Win.read_events(input, mut all, 1, mut got)
+            }
+            if ok == 0 || got == 0 { return found }
+            if e[0] & 0xffff == 1 && e[1] != 0 && (e[2] >> 16 == 0x1b || e[3] >> 16 == 3) { found = true }
+        }
+    }
+    let found = false
+    while true {
+        // File 0, and POLLIN.
+        let files: Vec<u64> = [1u64 << 32]
+        let ready = {
+            let all: [u64] = files.slice_mut(0, 1)
+            Posix.poll(mut all, 1, 0)
+        }
+        if ready <= 0 { return found }
+        let b = Ends { output: 0, process: 0 }.read()
+        if b.is_empty() { return found }
+        // A key such as an arrow also starts with Esc, but it has more bytes.
+        if b.contains(3) || b[b.len() - 1] == 0x1b { found = true }
+    }
+    found
+}
+
+fn raw_off(r: Raw) needs { Win, Posix } {
+    if std.os.target() is .Windows {
+        let _ = Win.set_mode(Win.std_handle(INPUT), r.modes[0].to_u32())
+        let _ = Win.set_mode(Win.std_handle(OUTPUT), r.modes[1].to_u32())
+        let _ = Win.set_input_page(r.modes[2].to_u32())
+        let _ = Win.set_output_page(r.modes[3].to_u32())
+    } else {
+        let _ = Posix.tcsetattr(0, 0, r.modes.view_of())
+    }
+}
+
+// Waits for keys. An empty answer means that the window is gone. `high` is the first half of a character.
+fn read_keys(mut high: u32) -> Vec<u8> needs { Win, std.os.Libc } {
+    if std.os.target() is .Windows {
+        let units: Vec<u16> = Vec.filled(4096, 0u16)
+        let got: u32 = 0
+        let ok = {
+            let all: [u16] = units.slice_mut(0, 4096)
+            Win.read_console(Win.std_handle(INPUT), mut all, 4096, mut got, .None)
+        }
+        let out: Vec<u8> = []
+        if ok == 0 { return out }
+        for i in 0..got.to_u64() {
+            let u = units[i].to_u32()
+            if u >= 0xd800 && u < 0xdc00 {
+                high = u
+                continue
+            }
+            let low = u >= 0xdc00 && u < 0xe000
+            let c = if low && high != 0 { 0x10000 + ((high - 0xd800) << 10) + (u - 0xdc00) } else if low { 0xfffd } else { u }
+            high = 0
+            let _ = out.push_scalar(c)
+        }
+        // Zero units is no error, so the answer must not look like the end.
+        if out.is_empty() { out.push(0) }
+        return out
+    }
+    Ends { output: 0, process: 0 }.read()
+}
+
+@derive(Show)
+pub struct Parent { pub id: u32, pub name: str }
+
+// The programs that started this one, nearest first.
+fn parents() -> Vec<Parent> needs { Win, Posix, std.sys.Fs, std.sys.Process } {
+    let found: Vec<Parent> = []
+    if std.os.target() is .Windows {
+        let all = win_processes()
+        let next = parent_of(all, std.sys.Process.pid())
+        // Windows uses process numbers again, so a chain can have a loop.
+        while found.len() < 32 {
+            let at = all.find_index { p => p.1 == next } ?? break
+            found.push(Parent { id: next, name: all[at].2.clone() })
+            next = all[at].0
+        }
+        return found
+    }
+    let next = Posix.getppid().to_u32()
+    while next > 0 && found.len() < 32 {
+        let .Some((parent, name)) = unix_process(next) else { break }
+        found.push(Parent { id: next, name: move name })
+        next = parent
+    }
+    found
+}
+
+fn parent_of(all: Vec<(u32, u32, str)>, id: u32) -> u32 {
+    for p in all { if p.1 == id { return p.0 } }
+    0
+}
+
+// Each process as its parent, its number and its program name.
+fn win_processes() -> Vec<(u32, u32, str)> needs { Win } {
+    let out: Vec<(u32, u32, str)> = []
+    if !(std.os.target() is .Windows) { return out }
+    let list = Win.snapshot(2, 0)
+    if list == std.u64.MAX { return out }
+    // PROCESSENTRY32W: the process is number 2, the parent number 8, and the name starts at number 11.
+    let e: Vec<u32> = Vec.filled(142, 0u32)
+    e[0] = 568
+    let more = {
+        let all: [u32] = e.slice_mut(0, 142)
+        Win.first_process(list, mut all)
+    }
+    while more != 0 {
+        let units: Vec<u16> = []
+        for i in 11..141u64 {
+            units.push((e[i] & 0xffff).to_u16())
+            units.push((e[i] >> 16).to_u16())
+        }
+        let end = units.find_index { u => u == 0 } ?? units.len()
+        units.truncate(end)
+        let name = std.sys.utf16_to_utf8(units) catch { _ => "" }
+        out.push((e[8], e[2], name.lower()))
+        let all: [u32] = e.slice_mut(0, 142)
+        more = Win.next_process(list, mut all)
+    }
+    let _ = Win.close(list)
+    out
+}
+
+fn unix_process(id: u32) -> Option<(u32, str)> needs { std.sys.Fs, std.sys.Process } {
+    if std.os.target() is .MacOs {
+        let cmd = std.sys.command("ps")
+        cmd.args = ["-o", "ppid=,comm=", "-p", "${id}"]
+        let done = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return .None }
+        let line = done.stdout.trim()
+        let gap = line.find(" ") catch { _ => return .None }
+        let parent = std.text.parse_u64(line[0..gap]) catch { _ => return .None }
+        let name = std.path.file_name_in(.Posix, line[gap..line.len()].trim()) catch { _ => return .None }
+        return .Some((parent.to_u32(), if name.starts_with("-") { name[1..name.len()].clone() } else { name }))
+    }
+    let .Some(stat) = get("/proc/${id}/stat") else { return .None }
+    // The name is in brackets and can have spaces and brackets itself.
+    let from = stat.find("(") catch { _ => return .None }
+    let to = stat.rfind(")") catch { _ => return .None }
+    let rest = stat[(to + 1)..stat.len()].trim().split(" ")
+    if rest.len() < 2 { return .None }
+    let parent = std.text.parse_u64(rest[1]) catch { _ => return .None }
+    .Some((parent.to_u32(), stat[(from + 1)..to].clone()))
+}
+
+fn is_running(id: u32) -> bool needs { std.sys.Process } {
+    // An error other than "no such process" means that it belongs to somebody else.
+    try { std.sys.Process.kill(id.to_u64(), 0)?; true } catch { std.os.Errno { code } => code != std.os.ESRCH }
+}
+
+fn same_terminal(shell: u32) -> bool needs { Win, Posix } {
+    if std.os.target() is .Windows {
+        let ids: Vec<u32> = Vec.filled(256, 0u32)
+        let n = {
+            let all: [u32] = ids.slice_mut(0, 256)
+            Win.console_processes(mut all, 256)
+        }
+        ids.truncate(std.num.min(n.to_u64(), 256))
+        return ids.contains(shell)
+    }
+    Posix.getsid(0) == shell.to_i32()
+}
+
+// The text after `a` in the address bar of Explorer, with its quotes, which normal arguments lose.
+fn from_explorer() -> Option<str> needs { Win, Posix, std.sys.Fs, std.sys.Process } {
+    if !(std.os.target() is .Windows) { return .None }
+    let up = parents()
+    if up.is_empty() || up[0].name != "explorer.exe" { return .None }
+    let text = Win.command_line()
+    let n = Win.length(text).to_u64()
+    let units: Vec<u16> = Vec.filled(n, 0u16)
+    {
+        let all: [u16] = units.slice_mut(0, n)
+        Win.copy(mut all, text, n * 2)
+    }
+    let line = std.sys.utf16_to_utf8(units) catch { _ => return .None }
+    let quoted = line.starts_with("\"")
+    let at = (if quoted { line.find_from("\"", 1)? } else { line.find(" ")? }) catch { _ => return .Some("") }
+    .Some(line[(at + 1)..line.len()].trim())
+}
+
+fn enter_folder(path: str) -> bool needs { Win, Posix } {
+    if std.os.target() is .Windows { return Win.set_folder(std.sys.utf8_to_utf16_nul(path).view_of()) != 0 }
+    Posix.chdir(std.bytes.of_str("${path}\0")) == 0
+}

@@ -1,0 +1,27 @@
+Package {
+    name: "app"
+    version: "0.1.4"
+    entry: "app.main"
+    ffi: Ffi {
+        symbols: [
+            "CreatePipe", "CreatePseudoConsole", "ResizePseudoConsole", "ClosePseudoConsole",
+            "InitializeProcThreadAttributeList", "UpdateProcThreadAttribute", "CreateProcessW",
+            "GetProcessHeap", "HeapAlloc", "GetExitCodeProcess", "WaitForSingleObject",
+            "ReadFile", "WriteFile", "CloseHandle", "GetLastError",
+            "GetStdHandle", "GetConsoleMode", "SetConsoleMode", "GetConsoleCP", "SetConsoleCP",
+            "GetConsoleOutputCP", "SetConsoleOutputCP", "GetConsoleScreenBufferInfo", "ReadConsoleW",
+            "GetConsoleProcessList", "CreateToolhelp32Snapshot", "Process32FirstW", "Process32NextW",
+            "GetCommandLineW", "lstrlenW", "RtlMoveMemory",
+            "tcgetattr", "tcsetattr", "cfmakeraw", "isatty", "getppid", "getsid", "waitid", "chdir",
+            "SetCurrentDirectoryW", "GetNumberOfConsoleInputEvents", "ReadConsoleInputW", "poll",
+        ]
+    }
+    deps: [
+        Dep { name: "core" }
+        Dep { name: "syntax", allow_ffi: true }
+        Dep { name: "vt", source: .Blood }
+        Dep { name: "pty", source: .Blood, allow_ffi: true }
+        Dep { name: "toml", source: .Blood }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

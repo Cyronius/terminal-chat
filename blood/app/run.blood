@@ -1,0 +1,118 @@
+// Runs another program and draws the status while it works, 2026-12-30.
+namespace app
+
+struct Done { code: u8, out: str, err: str }
+
+// None when the program cannot start or needs more time than this. 0 seconds is no limit.
+fn program(c: std.sys.Command, input: str, seconds: u64, mut s: Screen) -> Option<Done> needs { Win, Posix, std.os.Libc, std.sys.Process, std.sys.Stdio, std.sys.Signals, std.sys.FsSys } {
+    let options = std.sys.SpawnOptions { stdin: if input.is_empty() { .Null } else { .Pipe }, stdout: .Capture, stderr: .Capture, own_group: false, reset_sigpipe: true }
+    let child = std.sys.spawn_io(c, options) catch { std.sys.IoError { .. } => return .None }
+    let watcher: Option<std.sys.SignalWatcher> = try { .Some(std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term, std.sys.Signal.Hup])?) } catch { std.sys.IoError { .. } => .None }
+    if !input.is_empty() {
+        let _ = try child.write_all(std.bytes.of_str(input))
+        child.close_stdin()
+    }
+    let (out, err) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    let began = std.perf.now_ns()
+    let (open, ended, stopped) = (true, false, false)
+    while !ended && !stopped && (seconds == 0 || std.perf.now_ns() - began < seconds * 1000 * MS) {
+        if open {
+            let got: Result<u64, std.sys.IoError> = try child.read_stdout_within(mut out, TICK)
+            let _ = try child.read_stderr_within(mut err, 1)
+            match got {
+                .Ok(n) => if n == 0 { open = false },
+                .Err(e) => if !(e.kind is .TimedOut) { open = false },
+            }
+        } else {
+            let end: Result<Option<std.sys.Exit>, std.sys.IoError> = try child.wait_within(TICK)
+            ended = match end { .Ok(x) => x.is_some(), .Err(_) => true }
+        }
+        if watcher is .Some(w) {
+            let signal: Result<Option<std.sys.Signal>, std.sys.IoError> = try std.sys.Signals.try_recv(w)
+            if signal is .Ok(x) { stopped = x.is_some() }
+        }
+        s.draw()
+    }
+    match move watcher {
+        .Some(w) => { let _ = try std.sys.Signals.close(move w) }
+        .None => {}
+    }
+    if !ended {
+        std.sys.IoChild.abort(move child)
+        if stopped {
+            s.leave()
+        }
+        return .None
+    }
+    let end = std.sys.IoChild.close(move child) catch { std.sys.IoError { .. } => return .None }
+    .Some(Done { code: match end.status { .Code { code } => code, _ => 1 }, out: lossy(out.view_of()), err: "${lossy(err.view_of())}${end.stderr}" })
+}
+
+// The output of a program that gets no input. None also when it needs more time than this.
+fn output(c: std.sys.Command, seconds: u64, mut s: Screen) -> Option<str> needs { Win, Posix, std.os.Libc, std.sys.Process, std.sys.Stdio, std.sys.Signals, std.sys.FsSys } {
+    if program(c, "", seconds, mut s) is .Some(d) { .Some(d.out.clone()) } else { .None }
+}
+
+// Runs a program that shows its own progress.
+fn show_run(path: str, args: Vec<str>, mut s: Screen) needs { std.sys.Process, std.sys.Stdio } fails { Trouble } {
+    s.show_cursor()
+    let c = std.sys.command(path)
+    c.args = args.clone()
+    c.stdout = .Inherit
+    c.stderr = .Inherit
+    let end = (std.sys.Process.run_status(c) catch { e => fail Trouble { text: "cannot start ${path}: ${e}" } }).status
+    if !(end is .Code { code: 0 }) { fail Trouble { text: "${path} ${std.text.join(args, " ")} failed with ${end}" } }
+}
+
+// A program with these arguments. Windows starts a .cmd file through cmd.exe, which reads quotes, & and % in another way.
+fn own_command(path: str, args: Vec<str>) -> std.sys.Command {
+    let end = path.lower()
+    if !on_windows() || !end.ends_with(".cmd") && !end.ends_with(".bat") {
+        let c = std.sys.command(path)
+        c.args = args.clone()
+        return c
+    }
+    let line = "/e:ON /v:OFF /d /c \"\"${path}\""
+    for a in args { line.push(" ${batch_word(a)}") }
+    let c = std.sys.command("cmd.exe")
+    c.raw_win_args = .Some("${line}\"")
+    c
+}
+
+// The same rules as the standard library of Rust.
+fn batch_word(arg: str) -> str {
+    let a = arg.replace("\r", " ").replace("\n", " ")
+    if !a.is_empty() && !a.ends_with("\\") && has_only(a, "#$$*+-./:?@\\_") { return a }
+    let out = "\""
+    let slashes: u64 = 0
+    for c in a.chars() {
+        if c == '\\' { slashes += 1 } else {
+            // A quote ends the text for cmd.exe, so it stands twice, and the backslashes before it too.
+            if c == '"' {
+                out.push("\\".repeat(slashes))
+                out.push("\"")
+            }
+            // An empty variable after the first %, so that %NAME% stays as it is.
+            if c == '%' { out.push("%%cd:~,") }
+            slashes = 0
+        }
+        out.push_scalar(c)
+    }
+    out.push("\\".repeat(slashes))
+    "${out}\""
+}
+
+// JSON values that can be missing.
+fn item(v: std.json.Value, key: str) -> std.json.Value { v.get(key) catch { _ => std.json.Value.Null } }
+
+fn items(v: std.json.Value) -> Vec<std.json.Value> {
+    let all: Vec<std.json.Value> = []
+    for i in 0..(if v.is_array() { v.len() } else { 0 }) { all.push(v.at(i) catch { _ => std.json.Value.Null }) }
+    all
+}
+
+fn item_text(v: std.json.Value, key: str) -> Option<str> { item(v, key).as_str() }
+
+fn object_of(all: Vec<(str, std.json.Value)>) -> std.json.Value { json_of("{${std.text.join(["${json(m.0)}:${m.1.encode()}" for m in all], ",")}}") }
+
+fn json_of(text: str) -> std.json.Value { std.json.Value.parse(text) catch { _ => std.json.Value.Null } }

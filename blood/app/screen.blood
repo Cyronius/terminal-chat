@@ -1,0 +1,102 @@
+// What `a` prints outside the recorder: the animated `a`, the answer, and short messages. Part of src/ui.rs, 2026-12-30.
+namespace app
+
+const BRAND: str = "\x1b[1;36ma\x1b[0m"
+const DIM: str = "\x1b[2m"
+const OFF: str = "\x1b[0m"
+
+// The brand `a` tries on its accents while `a` waits. The usual terminal fonts have all of these.
+const LETTERS: str = "aàầâấáảẩẫãẵẳắăằǎäåāaąạậặaα"
+const TICK: u64 = 100_000_000
+const TICKS_PER_LETTER: u64 = 2
+
+fn hint(text: str) needs { std.sys.Stdio } { print("${DIM}${text}${OFF}\n") }
+
+fn say(text: str) needs { std.sys.Stdio } { print("${BRAND} ${text}\n") }
+
+fn print(text: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out(text) }
+
+fn print_error(text: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_err_bytes(text) }
+
+pub struct Screen {
+    // The hotkey screen reads a pipe, so it must ask for the animation.
+    priv animated: bool,
+    priv terminal: bool,
+    priv status: Option<str> = .None,
+    priv shown: str = "",
+    priv start: u64 = 0,
+    priv hidden: bool = false,
+    keys: Keys = Keys {},
+    priv watched: Option<Raw> = .None,
+    priv stop: bool = false,
+}
+
+fn Screen.new() -> Screen needs { Win, Posix, std.sys.Env } {
+    Screen { animated: shows(2) || std.sys.Env.var("A_ANIMATE").is_some(), terminal: shows(1) }
+}
+
+fn Screen.cursor(s: Screen, code: str) needs { std.sys.Stdio } { if s.terminal { print(code) } else { print_error(code) } }
+
+// The cursor stays hidden until somebody can type again, also while the answer arrives.
+fn Screen.set_status(mut s: Screen, text: str) needs { std.sys.Stdio } {
+    if !s.animated { return }
+    s.hide_cursor()
+    if s.status.is_none() { s.start = std.perf.now_ns() }
+    s.status = .Some(text.clone())
+    s.draw()
+}
+
+fn Screen.hide_cursor(mut s: Screen) needs { std.sys.Stdio } {
+    if !std.mem.replace(mut s.hidden, true) { s.cursor("\x1b[?25l") }
+}
+
+fn Screen.draw(mut s: Screen) needs { std.sys.Stdio } {
+    let .Some(text) = s.status else { return }
+    let letters: Vec<std.text.Char> = [c for c in LETTERS.chars()]
+    let n = (std.perf.now_ns() - s.start) / TICK / TICKS_PER_LETTER
+    let letter = ""
+    letter.push_scalar(letters[n % letters.len()])
+    let line = "\r\x1b[1;36m${letter}${OFF} ${DIM}${text}${OFF}\x1b[K"
+    if line == s.shown { return }
+    print_error(line)
+    s.shown = line
+}
+
+fn Screen.end_status(mut s: Screen) needs { std.sys.Stdio } {
+    if std.mem.replace(mut s.status, .None).is_some() { print_error("\r\x1b[K") }
+    s.shown = ""
+}
+
+// From now on, `stopped` finds Esc and Ctrl+C.
+fn Screen.watch(mut s: Screen) needs { Win, Posix } {
+    s.stop = false
+    // A key from before must not answer the next question.
+    s.keys = Keys {}
+    if s.watched.is_none() { s.watched = watch_on() }
+}
+
+fn Screen.unwatch(mut s: Screen) needs { Win, Posix } { if std.mem.replace(mut s.watched, .None) is .Some(r) { raw_off(r) } }
+
+fn Screen.stopped(mut s: Screen) -> bool needs { Win, Posix, std.os.Libc } {
+    if s.watched.is_some() && !s.stop { s.stop = stop_key() }
+    s.stop
+}
+
+// Ends the program after a signal, and leaves the terminal as it was.
+fn Screen.leave(mut s: Screen) needs { Win, Posix, std.sys.Stdio, std.sys.Process } {
+    s.end_status()
+    s.unwatch()
+    s.show_cursor()
+    std.sys.Process.exit(130)
+}
+
+fn Screen.show_cursor(mut s: Screen) needs { std.sys.Stdio } {
+    if std.mem.replace(mut s.hidden, false) { s.cursor("\x1b[?25h") }
+}
+
+// The width of the window. 0 when the text goes to a file or another program.
+fn text_width() -> u64 needs { Win, Posix, std.os.Libc, std.sys.Env } {
+    if shows(1) { return window_size().cols.to_u64() }
+    // The recorder tells its hotkey screen the width.
+    std.text.parse_u64(std.sys.Env.var("A_ANIMATE") ?? "") catch { _ => 0u64 }
+}

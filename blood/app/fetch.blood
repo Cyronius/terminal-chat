@@ -1,0 +1,294 @@
+// Gets models from Hugging Face and engines from GitHub, through curl. The same rules as src/fetch.rs, 2026-12-30.
+namespace app
+
+@derive(Eq, Show)
+struct Remote { url: str, path: str, size: u64, sha256: str }
+
+// One choice in the list. A large model can have more than one file.
+@derive(Eq, Show)
+struct Build { name: str, files: Vec<Remote> }
+
+fn Build.size(b: Build) -> u64 {
+    let n: u64 = 0
+    for f in b.files { n += f.size }
+    n
+}
+
+fn hub() -> str needs { std.sys.Env } { setting("HF_ENDPOINT") ?? "https://huggingface.co" }
+
+fn curl() -> str needs { std.sys.Fs, std.sys.Env } fails { Trouble } {
+    if which("curl") is .Some(p) { return p }
+    fail Trouble { text: "curl is not installed, and `a` needs it for this" }
+}
+
+// The status and the text of a page. `more` is extra lines for curl. Status 0 means that nobody answers.
+fn page(url: str, more: str, seconds: u64, mut s: Screen) -> (u64, str, str) needs { Win, Posix, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Threads, std.sys.Signals, std.sys.FsSys, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { Trouble } {
+    let c = std.sys.command(curl()?)
+    c.args = ["-q", "-sSL", "-A", "a-cli", "--max-time", "${seconds}", "-w", "\\n%{http_code}", "-K", "-"]
+    let .Some(d) = program(c, "url = \"${quoted(url)}\"\n${more}", seconds + 5, mut s) else { return (0, "", "no answer") }
+    let at = d.out.rfind("\n") catch { _ => return (0, "", d.err.trim()) }
+    let status = std.text.parse_u64(d.out[(at + 1)..d.out.len()].trim()) catch { _ => 0u64 }
+    (if d.code == 0 { status } else { 0 }, d.out[0..at].clone(), d.err.trim())
+}
+
+fn json_page(url: str, more: str, mut s: Screen) -> std.json.Value needs { Win, Posix, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Threads, std.sys.Signals, std.sys.FsSys, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { Trouble } {
+    let (status, body, why) = page(url, more, 60, mut s)?
+    if status < 200 || status > 299 { fail Trouble { text: "cannot reach ${url}: ${if status == 0 { why } else { "status ${status}" }}" } }
+    std.json.Value.parse(body) catch { _ => fail Trouble { text: "${url} gave an unknown answer" } }
+}
+
+// The names of the models and their numbers of downloads.
+fn search_hub(text: str, mut s: Screen) -> Vec<(str, u64)> needs { Win, Posix, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Threads, std.sys.Signals, std.sys.FsSys, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { Trouble } {
+    let more = "get\ndata-urlencode = \"search=${quoted(text)}\"\ndata = \"filter=gguf&sort=downloads&direction=-1&limit=40\"\n"
+    let out: Vec<(str, u64)> = []
+    for m in items(json_page("${hub()}/api/models", more, mut s)?) {
+        if item_text(m, "id") is .Some(id) { if is_chat(id) { out.push((id, item(m, "downloads").as_u64() ?? 0)) } }
+    }
+    out
+}
+
+fn builds_of(repo: str, mut s: Screen) -> Vec<Build> needs { Win, Posix, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Threads, std.sys.Signals, std.sys.FsSys, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { Trouble } {
+    parse_builds(json_page("${hub()}/api/models/${repo}/tree/main?recursive=true", "", mut s)?, repo, hub())
+}
+
+fn parse_builds(v: std.json.Value, repo: str, hub: str) -> Vec<Build> {
+    let files: Vec<Remote> = []
+    for f in items(v) {
+        let .Some(path) = item_text(f, "path") else { continue }
+        let .Some(sha256) = item_text(item(f, "lfs"), "oid") else { continue }
+        // A name must not leave the folder of the model.
+        let bad = path.replace("\\", "/").split("/").any { p => p == ".." || p.is_empty() || p.contains(":") }
+        if path.lower().ends_with(".gguf") && is_chat(path) && !bad {
+            files.push(Remote { url: "${hub}/${repo}/resolve/main/${path}", path, size: item(f, "size").as_u64() ?? 0, sha256 })
+        }
+    }
+    files.sort_by_key { f => f.path.clone() }
+    let builds: Vec<Build> = []
+    for f in files {
+        // "x-00002-of-00003.gguf" belongs to the same model as "x-00001-of-00003.gguf".
+        let base = f.path[0..(f.path.len() - 5)].clone()
+        let at = try { base.rfind("-of-")? } catch { std.NotFound {} => 0u64 }
+        let name = if at >= 6 && base.is_char_boundary(at - 6) { base[0..(at - 6)].clone() } else { base }
+        let known = builds.find_index { b => b.name == name }
+        if known is .Some(i) { builds[i].files.push(f.clone()) } else { builds.push(Build { name, files: [f.clone()] }) }
+    }
+    builds.sort_by_key { b => b.size() }
+    builds
+}
+
+// Q4_K_M is the usual balance between size and quality.
+fn usual(builds: Vec<Build>) -> u64 {
+    for q in ["Q4_K_M", "Q4_K", "Q4_0", "Q8_0"] {
+        for i in 0..builds.len() { if builds[i].name.upper().contains(q) { return i } }
+    }
+    0
+}
+
+// Saves into ~/.models/<owner>/<repo>/ and gives the file to load.
+fn get_model(repo: str, build: Build, mut s: Screen) -> str needs { Win, Posix, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Threads, std.sys.Signals, std.sys.FsSys, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { Trouble } {
+    let dir = join(home(), ".models")
+    for p in repo.split("/") { dir = join(dir, p) }
+    let first = ""
+    for f in build.files {
+        let to = dir.clone()
+        for p in f.path.split("/") { to = join(to, p) }
+        download(f, to, mut s)?
+        if first.is_empty() { first = to }
+    }
+    first
+}
+
+fn io_trouble(e: std.sys.IoError) -> Trouble { Trouble { text: "${e.path}: ${e.kind}" } }
+
+fn download(from: Remote, to: str, mut s: Screen) needs { Win, Posix, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Threads, std.sys.Signals, std.sys.FsSys, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { Trouble } {
+    if size_of(to) == .Some(from.size) { return }
+    std.sys.Fs.make_dir_all(std.path.parent_in(std.path.host_flavor(), to) ?? "") catch { e => fail io_trouble(e) }
+    let part = "${to}.part"
+    if (size_of(part) ?? 0) > from.size { drop_file(part) }
+    let got = receive(from, part, mut s)
+    s.end_status()
+    match got {
+        // The server cannot continue in the middle of a file.
+        .Err(.Again) => {
+            drop_file(part)
+            got = receive(from, part, mut s)
+            s.end_status()
+        }
+        _ => {}
+    }
+    match got {
+        .Ok(sum) => if sum != from.sha256.lower() {
+            drop_file(part)
+            fail Trouble { text: "the download of ${from.path} is damaged, so it was deleted" }
+        },
+        .Err(.Again) => fail Trouble { text: "cannot download ${from.url}" },
+        .Err(.Stopped(t)) => fail Trouble { text: t },
+    }
+    std.sys.Fs.rename(part, to) catch { e => fail io_trouble(e) }
+}
+
+enum Failed { Again, Stopped(str) }
+
+// curl writes the file. This reads the new bytes at the same time for the checksum, and gives it at the end.
+fn receive(from: Remote, part: str, mut s: Screen) -> Result<str, Failed> needs { Win, Posix, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Threads, std.sys.Signals, std.sys.FsSys, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } {
+    let have = size_of(part) ?? 0
+    let c = std.sys.command(which("curl") ?? "curl")
+    c.args = ["-q", "-sSL", "--fail", "-A", "a-cli", "--connect-timeout", "30", "--speed-limit", "1", "--speed-time", "30", "-C", "-", "-o", part.clone(), "--url", from.url.clone()]
+    if have == from.size { c.args = ["--version"] }
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Capture, own_group: false, reset_sigpipe: true }
+    let child = std.sys.spawn_io(c, options) catch { e => return .Err(.Stopped("cannot start curl: ${e}")) }
+    let watcher: Option<std.sys.SignalWatcher> = try { .Some(std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term, std.sys.Signal.Hup])?) } catch { std.sys.IoError { .. } => .None }
+    let hash = std.crypto.Sha256.new()
+    let errors = std.bytes.Bytes.new()
+    let (done, shown, began) = (0u64, 0u64, std.perf.now_ns())
+    let (ended, complete, stopped) = (false, false, false)
+    let code: u8 = 1
+    while !complete && !stopped {
+        let n = add_new(part, done, mut hash)
+        done += n
+        if n == 0 {
+            if ended { complete = true } else {
+                let end: Result<Option<std.sys.Exit>, std.sys.IoError> = try child.wait_within(TICK)
+                match end {
+                    .Ok(x) => if x is .Some(e) {
+                        ended = true
+                        if e is .Code { code: k } { code = k }
+                    },
+                    .Err(_) => ended = true,
+                }
+                let _ = try child.read_stderr_within(mut errors, 1)
+            }
+        }
+        let now = std.perf.now_ns()
+        if done <= have { began = now }
+        if now - shown > 200 * MS {
+            shown = now
+            s.set_status(if done < have { "Checking the part that is already here..." } else { progress(from, done, done - have, now - began) })
+        } else { s.draw() }
+        if watcher is .Some(w) {
+            let signal: Result<Option<std.sys.Signal>, std.sys.IoError> = try std.sys.Signals.try_recv(w)
+            if signal is .Ok(x) { stopped = x.is_some() }
+        }
+    }
+    match move watcher {
+        .Some(w) => { let _ = try std.sys.Signals.close(move w) }
+        .None => {}
+    }
+    if stopped {
+        std.sys.IoChild.abort(move child)
+        s.end_status()
+        s.show_cursor()
+        std.sys.Process.exit(130)
+        return .Err(.Stopped("stopped"))
+    }
+    let end: Result<std.sys.Output, std.sys.IoError> = try std.sys.IoChild.close(move child)
+    let why = lossy(errors.view_of())
+    if end is .Ok(o) { why.push(o.stderr) }
+    // 33: the server does not know ranges.
+    if code == 33 { return .Err(.Again) }
+    if code == 22 { return .Err(.Stopped("cannot download ${from.url}: ${why.trim()}")) }
+    if code != 0 { return .Err(.Stopped("the download stopped. Try again to continue it: ${why.trim()}")) }
+    if done != from.size { return .Err(.Stopped("the download stopped early. Try again to continue it")) }
+    .Ok(std.enc.hex_32(hash.finish()))
+}
+
+// Adds the bytes after `at` to the checksum, at most 4 MB.
+fn add_new(file: str, at: u64, mut hash: std.crypto.Sha256) -> u64 needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(file, .Read) catch { std.sys.IoError { .. } => return 0 }
+    let buf = std.bytes.Bytes.new()
+    let n = std.sys.Fs.read_at(fd, at, 0x40_0000, mut buf) catch { std.sys.IoError { .. } => 0u64 }
+    std.sys.Fs.close_quiet(move fd)
+    if n > 0 { hash.update(buf.view_of()) }
+    n
+}
+
+fn progress(from: Remote, done: u64, new: u64, ns: u64) -> str {
+    let parts = from.path.split("/")
+    let bar = std.num.min(done * 20 / std.num.max(from.size, 1), 20)
+    let speed = new * 1000 / std.num.max(ns / MS, 100)
+    let left = less(from.size, done) / std.num.max(speed, 1)
+    let rate = if new == 0 { "" } else { ", ${speed / 1_000_000} MB/s, ${left} s left" }
+    "${parts[parts.len() - 1]}  \x1b[0;36m${"━".repeat(bar)}\x1b[0;2m${"─".repeat(20 - bar)} ${gb(done)} of ${gb(from.size)} GB${rate}"
+}
+
+// The file name of the ready build between the version and the end, for this machine.
+fn build_name(name: str) -> Option<str> {
+    let arm = std.os.host_cpu() is .Aarch64
+    if name == "gufo" {
+        if arm { return .None }
+        return match std.os.target() { .Windows => .Some("windows-x86_64.zip"), .Linux => .Some("linux-x86_64.tar.gz"), _ => .None }
+    }
+    match std.os.target() {
+        .Windows => .Some(if arm { "bin-win-vulkan-arm64.zip" } else { "bin-win-vulkan-x64.zip" }),
+        .Linux => .Some(if arm { "bin-ubuntu-vulkan-arm64.tar.gz" } else { "bin-ubuntu-vulkan-x64.tar.gz" }),
+        .MacOs => if arm { .Some("bin-macos-arm64.tar.gz") } else { .None },
+        _ => .None,
+    }
+}
+
+fn release_of(name: str, mut s: Screen) -> std.json.Value needs { Win, Posix, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Threads, std.sys.Signals, std.sys.FsSys, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { Trouble } {
+    if name == "gufo" { return json_page("https://api.github.com/repos/gufo-org/gufo/releases/latest", "", mut s)? }
+    let (status, text, _) = page("https://github.com/ggml-org/llama.cpp/releases/latest/download/nightly-tag.txt", "", 60, mut s)?
+    if status != 200 { fail Trouble { text: "cannot reach GitHub" } }
+    let tag = text.trim()
+    if !is_tag(tag) || tag.contains(".") { fail Trouble { text: "GitHub gave an unknown llama.cpp version" } }
+    json_page("https://api.github.com/repos/ggml-org/llama.cpp/releases/tags/${tag}", "", mut s)?
+}
+
+fn is_tag(t: str) -> bool {
+    for b in std.bytes.of_str(t) { if !std.text.is_ascii_alnum(b) && b != '.' { return false } }
+    !t.is_empty()
+}
+
+// "llama-server" or "gufo". Gives the path of the program.
+fn install(program_name: str, mut s: Screen) -> str needs { Win, Posix, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Threads, std.sys.Signals, std.sys.FsSys, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { Trouble } {
+    if engine(program_name) is .Some(p) { return p }
+    let name = if program_name == "gufo" { "gufo" } else { "llama.cpp" }
+    let .Some(build) = build_name(name) else { fail Trouble { text: "${name} has no ready build for this machine. Install ${program_name} yourself" } }
+    s.set_status("Looking for ${name}...")
+    let v = release_of(name, mut s)?
+    s.end_status()
+    let tag = item_text(v, "tag_name") ?? ""
+    if !is_tag(tag) { fail Trouble { text: "GitHub gave an unknown version" } }
+    let file = "${if name == "gufo" { "gufo" } else { "llama" }}-${tag}-${build}"
+    let assets = items(item(v, "assets"))
+    let at = assets.find_index { a => item_text(a, "name") == .Some(file.clone()) } ?? fail Trouble { text: "${file} does not exist" }
+    let sha = item_text(assets[at], "digest") ?? ""
+    if !sha.starts_with("sha256:") { fail Trouble { text: "the build has no checksum" } }
+    let from = Remote { url: item_text(assets[at], "browser_download_url") ?? "", path: file.clone(), size: item(assets[at], "size").as_u64() ?? 0, sha256: sha[7..sha.len()].clone() }
+    say("Getting ${name} ${tag} from GitHub, ${from.size / 1_000_000} MB. It runs the model.")
+    let root = join(data_folder(), name)
+    let archive = join(root, file)
+    download(from, archive, mut s)?
+    let temp = join(root, "${tag}.part")
+    drop_folder(temp)
+    std.sys.Fs.make_dir_all(temp) catch { e => fail io_trouble(e) }
+    // The tar in Git Bash cannot read zip files, but the one in Windows can.
+    let c = std.sys.command(if on_windows() { "C:\\Windows\\System32\\tar.exe" } else { "tar" })
+    c.args = ["-xf", archive.clone(), "-C", temp.clone()]
+    s.set_status("Unpacking ${name}...")
+    let done = program(c, "", 0, mut s)
+    s.end_status()
+    let good = if done is .Some(d) { d.code == 0 } else { false }
+    if !good { fail Trouble { text: "cannot unpack ${archive}" } }
+    std.sys.Fs.rename(temp, join(root, tag)) catch { e => fail io_trouble(e) }
+    drop_file(archive)
+    if engine(program_name) is .Some(p) { return p }
+    fail Trouble { text: "the build of ${name} has no ${program_name}" }
+}
+
+// gufo has code only for the GPUs of Strix Halo, Strix Point and their successors.
+fn gufo_runs_on(cpu: str) -> bool {
+    let c = cpu.upper()
+    c.contains("RYZEN AI MAX") || c.contains("RYZEN AI 9 ")
+}
+
+fn cpu(mut s: Screen) -> str needs { Win, Posix, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Threads, std.sys.Signals, std.sys.FsSys, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } {
+    let text = if on_windows() {
+        let c = std.sys.command("reg.exe")
+        c.args = ["query", "HKLM\\HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0", "-v", "ProcessorNameString"]
+        output(c, 10, mut s) ?? ""
+    } else { get("/proc/cpuinfo") ?? "" }
+    for l in text.lines() { if l.contains("ProcessorNameString") || l.starts_with("model name") { return l.clone() } }
+    ""
+}

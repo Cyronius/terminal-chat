@@ -1,0 +1,224 @@
+// Finds the shell and gives it the lines that print the marks. The same rules as src/shells.rs, 2026-12-30.
+namespace app
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Bash, Zsh, PowerShell, Other }
+
+const BASH_RC: str = r#"
+if [ -n "$MSYSTEM" ]; then
+  # The slow half of /etc/profile only sets variables, and the outer shell already has them.
+  if [ -n "$ORIGINAL_PATH" ] && [ -d /etc/profile.d ]; then
+    for __a_f in /etc/profile.d/*.sh /etc/bash.bashrc; do [ -f "$__a_f" ] && . "$__a_f"; done; unset __a_f
+  elif [ -f /etc/profile ]; then . /etc/profile; fi
+  if [ -f ~/.bash_profile ]; then . ~/.bash_profile; elif [ -f ~/.bashrc ]; then . ~/.bashrc; fi
+else
+  [ -f /etc/bash.bashrc ] && . /etc/bash.bashrc
+  if [ -f ~/.bashrc ]; then . ~/.bashrc; elif [ -f ~/.bash_profile ]; then . ~/.bash_profile; fi
+fi
+# Some systems have their own `a`. In a session it is this program.
+unalias a 2>/dev/null; unset -f a
+__a_done() { local e=$?; printf '\e]133;D;%s\a' "$e"; return $e; }
+__a_start() {
+  local h; h=$(HISTTIMEFORMAT= history 1)
+  h=${h#"${h%%[![:space:]]*}"}; h=${h#* }; h=${h# }
+  # So that `a` also knows the aliases and functions of this shell.
+  case $h in a|'a '*) compgen -abkA function >| "$A_SESSION/own" ;; esac
+  h=${h//%/%25}; h=${h//$'\n'/%0A}
+  printf '\e]133;C;%s\a' "$h"
+}
+# Last, because some tools write a new PS1 before each prompt.
+__a_mark() { case $PS1 in *'133;B'*) ;; *) PS1="$PS1"'\[\e]133;B\a\]' ;; esac; }
+PROMPT_COMMAND="__a_done${PROMPT_COMMAND:+
+$PROMPT_COMMAND}"
+if [ ${#PROMPT_COMMAND[@]} -gt 1 ]; then PROMPT_COMMAND+=(__a_mark); else PROMPT_COMMAND+='
+__a_mark'; fi
+PS0='$(__a_start)'
+"#
+
+const ZSH_ENV: str = r#"
+__a_dir=$ZDOTDIR
+ZDOTDIR=${A_ZDOTDIR:-$HOME}
+[[ -f $ZDOTDIR/.zshenv ]] && . $ZDOTDIR/.zshenv
+A_ZDOTDIR=$ZDOTDIR
+ZDOTDIR=$__a_dir
+"#
+
+const ZSH_RC: str = r#"
+ZDOTDIR=$A_ZDOTDIR
+unset A_ZDOTDIR
+[[ -f $ZDOTDIR/.zshrc ]] && . $ZDOTDIR/.zshrc
+[[ $ZDOTDIR == $HOME ]] && unset ZDOTDIR
+unalias a 2>/dev/null; unfunction a 2>/dev/null
+__a_done() { printf '\e]133;D;%s\a' $? }
+__a_start() {
+  local h=${1//\%/%25}
+  [[ $1 == a || $1 == 'a '* ]] && print -rl -- ${(k)aliases} ${(k)functions} ${(k)builtins} ${(k)reswords} >| $A_SESSION/own
+  printf '\e]133;C;%s\a' "${h//$'\n'/%0A}"
+}
+# Last, because some themes write a new prompt each time.
+__a_mark() { [[ $PS1 == *'133;B'* ]] || PS1+=$'%{\e]133;B\a%}' }
+precmd_functions=(__a_done $precmd_functions __a_mark)
+preexec_functions+=(__a_start)
+"#
+
+const POWERSHELL_RC: str = r#"
+Remove-Item Alias:a, Function:a -Force -ErrorAction SilentlyContinue
+$global:__a_e = [string][char]27 + ']133;'
+$global:__a_prompt = $function:prompt
+$global:__a_read = $function:PSConsoleHostReadLine
+function global:prompt {
+  $ok = $?; $last = $global:LASTEXITCODE
+  $code = if ($ok) { 0 } elseif ($last) { $last } else { 1 }
+  $global:__a_e + "D;$code" + [char]7 + (& $global:__a_prompt) + $global:__a_e + 'B' + [char]7
+}
+function global:PSConsoleHostReadLine {
+  $line = & $global:__a_read
+  if ("$line" -match '^\s*a(\s|$)') { [IO.File]::WriteAllLines("$env:A_SESSION/own", [string[]](Get-ChildItem Alias:, Function:).Name) }
+  [Console]::Write($global:__a_e + 'C;' + [uri]::EscapeDataString("$line") + [char]7)
+  $line
+}
+"#
+
+fn kind_of(program: str) -> Kind {
+    match stem(program).lower() {
+        "bash" => .Bash,
+        "zsh" => .Zsh,
+        "powershell" | "pwsh" => .PowerShell,
+        _ => .Other,
+    }
+}
+
+fn Kind.quote(k: Kind, s: str) -> str {
+    let inner = if k is .PowerShell { s.replace("'", "''") } else { s.replace("'", "'\\''") }
+    "'${inner}'"
+}
+
+// Git can be in another folder, and inside Git Bash the PATH knows where.
+fn git_bash() -> str needs { std.sys.Fs, std.sys.Env } {
+    for d in std.path.split_paths(std.sys.Env.var("PATH") ?? "") {
+        let d = std.path.normalize(d).replace("\\", "/")
+        if !d.lower().ends_with("/usr/bin") { continue }
+        let bash = "${d[0..(d.len() - 8)]}/bin/bash.exe".replace("/", "\\")
+        if is_file(bash) { return bash }
+    }
+    if which("git") is .Some(git) {
+        let folder = std.path.parent_in(.Windows, git) catch { _ => "" }
+        let top = std.path.parent_in(.Windows, folder) catch { _ => "" }
+        let bash = "${top}\\bin\\bash.exe"
+        if is_file(bash) { return bash }
+    }
+    "C:\\Program Files\\Git\\bin\\bash.exe"
+}
+
+// The shell of this session, or the one that started this program.
+fn shell_path(session: Option<str>) -> str needs { Win, Posix, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if session.is_some() {
+        if std.sys.Env.var("A_SHELL_PATH") is .Some(p) { return p.clone() }
+    }
+    let up = parents()
+    if on_windows() {
+        // PowerShell inherits MSYSTEM when it starts from Git Bash, so the parent program decides first.
+        let at = up.find_index { p => p.name == "bash.exe" || p.name == "powershell.exe" || p.name == "pwsh.exe" }
+        if at is .Some(i) { if up[i].name != "bash.exe" { return up[i].name.clone() } }
+        return if std.sys.Env.var("MSYSTEM").is_some() { git_bash() } else { "powershell.exe" }
+    }
+    let usual = std.sys.Env.var("SHELL") ?? "/bin/sh"
+    // Only the nearest one, because a desktop can start from a login shell that the user does not use.
+    if up.is_empty() { return usual }
+    let name = up[0].name.clone()
+    let known = name == "bash" || name == "zsh" || name == "fish"
+    if !known || (std.path.file_name_in(.Posix, usual) ?? "") == name { return usual }
+    which(name) ?? usual
+}
+
+// PowerShell needs a second for this list, so the recorder makes it when the session starts.
+fn list_powershell(shell: str, file: str) needs { std.sys.Fs, std.sys.Process } {
+    let done = std.sys.Process.run_status(in_shell(shell, "(Get-Command -CommandType Alias,Function,Cmdlet).Name")) catch { std.sys.IoError { .. } => return }
+    if done.stdout.is_empty() { return }
+    let new = "${file}.new"
+    put(new, done.stdout)
+    let _ = try std.sys.Fs.rename(new, file)
+}
+
+fn in_shell(path: str, command: str) -> std.sys.Command {
+    let c = std.sys.command(path)
+    c.stderr = .Null
+    if kind_of(path) is .PowerShell {
+        // Encoded, because PowerShell 5.1 damages double quotes in arguments.
+        let text = "$$ProgressPreference = 'SilentlyContinue'\n${command}\nif (-not $$?) { if ($$LASTEXITCODE) { exit $$LASTEXITCODE } else { exit 1 } }"
+        let bytes: Vec<u8> = []
+        for u in std.sys.utf8_to_utf16_nul(text) { if u != 0 { bytes.push_u16_le(u) } }
+        c.args = ["-NoProfile", "-NonInteractive", "-OutputFormat", "Text", "-EncodedCommand", std.enc.base64_str(bytes, .Standard)]
+    } else {
+        c.args = ["-c", command.clone()]
+    }
+    c
+}
+
+// The program of the session with the files and settings that it needs.
+fn launch(program: Vec<str>, shell: str, dir: str, exe: str) -> (Kind, Launch) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    let name = if program.is_empty() { shell.clone() } else { program[0].clone() }
+    let kind = kind_of(name)
+    let set: Vec<(str, str)> = []
+    let args: Vec<str> = []
+    match kind {
+        .Bash => {
+            save(join(dir, "rc.sh"), BASH_RC)?
+            args = ["--rcfile", join(dir, "rc.sh").replace("\\", "/"), "-i"]
+        }
+        .Zsh => {
+            save(join(dir, ".zshenv"), ZSH_ENV)?
+            save(join(dir, ".zshrc"), ZSH_RC)?
+            set.push(("A_ZDOTDIR", std.sys.Env.var("ZDOTDIR") ?? std.sys.Env.var("HOME") ?? ""))
+            set.push(("ZDOTDIR", dir.clone()))
+            args = ["-i"]
+        }
+        .PowerShell => {
+            let rc = join(dir, "rc.ps1")
+            save(rc, POWERSHELL_RC)?
+            // Reads the file as text, so the script execution policy does not apply.
+            args = ["-NoLogo", "-NoExit", "-Command", "Invoke-Expression ([IO.File]::ReadAllText('${rc}'))"]
+        }
+        .Other => {}
+    }
+    for i in 1..std.num.max(program.len(), 1) { args.push(program[i].clone()) }
+    let own = std.path.parent_in(std.path.host_flavor(), exe) catch { _ => "" }
+    let gap = if on_windows() { ";" } else { ":" }
+    let path = std.sys.Env.var("PATH") ?? ""
+    set.push(("PATH", "${own}${gap}${path}"))
+    if !(kind is .Other) { set.push(("A_SHELL_PATH", name.clone())) }
+    let .Some(found) = which(name) else { fail std.sys.io(.NotFound, name) }
+    (kind, Launch { program: found, args: move args, set: move set, unset: [] })
+}
+
+// The name for the model. PowerShell 5.1 has no `&&`, and Git Bash has no `del`.
+fn shell_name(session: Option<str>) -> str needs { Win, Posix, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let path = shell_path(session)
+    match kind_of(path) {
+        .PowerShell => if stem(path).lower() == "powershell" { "Windows PowerShell 5.1" } else { "PowerShell" },
+        .Bash => if on_windows() { "Git Bash, with Unix commands" } else { "bash" },
+        .Zsh => "zsh",
+        .Other => "a Unix shell",
+    }
+}
+
+// The aliases and functions of this session. The shell writes them when the user types `a`.
+fn own_names(session: Option<str>) -> Vec<str> needs { std.sys.Fs } {
+    if session is .Some(d) { (get(join(d, "own")) ?? "").lines() } else { [] }
+}
+
+fn powershell_names(session: Option<str>) -> Vec<str> needs { Win, Posix, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let file = if session is .Some(d) { join(d, "names") } else { "" }
+    if get(file) is .Some(t) { return t.lines() }
+    let done = std.sys.Process.run_status(ask_powershell("(Get-Command -CommandType Alias,Function,Cmdlet).Name", session)) catch { std.sys.IoError { .. } => return [] }
+    if !file.is_empty() && !done.stdout.is_empty() { put(file, done.stdout) }
+    done.stdout.lines()
+}
+
+fn ask_powershell(command: str, session: Option<str>) -> std.sys.Command needs { Win, Posix, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let path = shell_path(session)
+    in_shell(if kind_of(path) is .PowerShell { path } else if on_windows() { "powershell.exe" } else { "pwsh" }, command)
+}
+
+// Version 5.1, which is part of Windows. Version 7 has the name pwsh.
+fn is_old_powershell(path: str) -> bool { stem(path).lower() == "powershell" }

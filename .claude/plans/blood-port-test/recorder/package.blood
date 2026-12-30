@@ -1,0 +1,7 @@
+Package {
+    name: "rec"
+    version: "0.1.0"
+    entry: "rec.main"
+    ffi: Ffi { symbols: ["GetStdHandle", "GetConsoleMode", "SetConsoleMode", "SetConsoleOutputCP"] }
+    deps: [Dep { name: "vt", source: .Blood }, Dep { name: "toml", source: .Blood }, Dep { name: "pty", source: .Blood, allow_ffi: true }, Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }]
+}

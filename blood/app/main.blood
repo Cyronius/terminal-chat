@@ -1,0 +1,395 @@
+// `a`: an assistant in the terminal. The same requests as src/main.rs, 2026-12-30.
+namespace app
+
+const HELP: str = "a                       start a session, or explain what just happened
+a <question>            ask the last model or agent
+a @                     list the models and agents
+a @name [question]      switch, and ask
+a --agent [@name] [task]  open an agent that can edit files and run commands
+a --setup               open the model wizard
+a --permissions         show and remove what the agent may do without a question
+a --add-skill <from>    add a skill from a folder or a GitHub address
+a --add-mcp <name> <command or address>  add tools for the agent from an MCP server
+a --startup on|off      start `a` with each new terminal window, or stop that
+a --init [program]      start a session with this program. In a session: a separate one
+"
+
+@derive(Eq, Show)
+enum Request {
+    Init(Vec<str>),
+    // From the folder menu of Explorer.
+    Here(str),
+    Setup,
+    Startup(str),
+    Version,
+    Permissions,
+    AddSkill(str),
+    AddMcp(Vec<str>),
+    Help,
+    List,
+    Ask { profile: Option<str>, question: str },
+    Agent { profile: Option<str>, task: str },
+}
+
+fn cut_word(s: str) -> (str, str) {
+    let at = s.skip_bytes(0) { b => b != 32 && b != 9 && b != 10 && b != 13 }
+    (s[0..at].clone(), s[at..s.len()].trim())
+}
+
+fn after_at(s: str) -> str { if s.starts_with("@") { s[1..s.len()].clone() } else { s.clone() } }
+
+fn parse(args: Vec<str>) -> Request {
+    if !args.is_empty() && args[0] == "--init" { return .Init(args.slice(1, args.len())) }
+    if args.len() == 2 && args[0] == "--here" { return .Here(args[1].clone()) }
+    let text = std.text.join(args, " ").trim()
+    let (first, rest) = cut_word(text)
+    if first == "--agent" || first == "-a" {
+        let (name, task) = cut_word(rest)
+        if name.len() > 1 && name.starts_with("@") { return .Agent { profile: .Some(after_at(name)), task } }
+        return .Agent { profile: .None, task: rest }
+    }
+    let alone = rest.is_empty()
+    match first {
+        "--setup" if alone => .Setup,
+        "--startup" if alone || rest == "on" || rest == "off" => .Startup(rest),
+        "--version" | "-V" if alone => .Version,
+        "--permissions" if alone => .Permissions,
+        "--add-skill" if !alone => .AddSkill(rest),
+        // With more arguments, the shell already did the quotes.
+        "--add-mcp" => .AddMcp(if args.len() > 1 { args.slice(1, args.len()) } else { split_words(rest) }),
+        "--help" | "-h" if alone => .Help,
+        "@" | "-p" | "--profile" if alone => .List,
+        "-p" | "--profile" => {
+            let (name, q) = cut_word(rest)
+            .Ask { profile: .Some(after_at(name)), question: q }
+        }
+        _ => if first.len() > 1 && first.starts_with("@") {
+            .Ask { profile: .Some(after_at(first)), question: rest }
+        } else {
+            .Ask { profile: .None, question: text }
+        },
+    }
+}
+
+// Two tests, because each one alone fails for some programs: a parent can be gone, and a tool can hide its terminal.
+fn is_ours(session: str) -> bool needs { Win, Posix, std.sys.Fs, std.sys.Process } {
+    if get(join(session, "shell")) is .Some(s) {
+        let id = std.text.parse_u64(s) catch { _ => 0u64 }
+        if id != 0 && same_terminal(id.to_u32()) { return true }
+    }
+    let .Some(id) = owner(session) else { return false }
+    (parents().any { p => p.id == id })
+}
+
+// A program in a session gets its own conversation. False when it is the program of this session,
+// because a startup file with `a --init bash` must not open one shell in the other without end.
+fn separate(outer: str, program: Vec<str>, depth: u64) -> bool needs { std.sys.Fs } {
+    let same = (get(join(outer, "program")) ?? "\n") == std.text.join(program, "\n")
+    !program.is_empty() && !same && depth < MAX_DEPTH
+}
+
+fn go(args: Vec<str>, p: Place) -> u8 needs { Win, Posix, pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Threads, std.sys.Signals, std.sys.FsSys, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, syntax.Parser, std.tasks.Tasks } fails { std.sys.IoError, toml.Error, Trouble } {
+    let request = parse(args)
+    if p.session is .Some(d) {
+        // PowerShell 5.1 damages double quotes in arguments, so the recorder's copy wins.
+        if get(join(d, "question")) is .Some(q) {
+            request = parse([q.clone()])
+            drop_file(join(d, "question"))
+        }
+    } else if !(request is .Init(_) | .Here(_)) {
+        // Without a session, the window from Explorer closes before anybody can read the answer.
+        if from_explorer() is .Some(text) { return start([], if text.is_empty() { .None } else { .Some(text) }, p)? }
+    }
+    match request {
+        .Help => std.sys.Stdio.write_out(HELP)?,
+        .Version => std.sys.Stdio.write_out("a 0.1.4\n")?,
+        .Here(folder) => {
+            if !enter_folder(folder) { return say_error("cannot open ${folder}") }
+            return start([], .None, p)?
+        }
+        .Init(program) => {
+            let .Some(outer) = p.session else { return start(program, .None, p)? }
+            if !separate(outer, program, p.depth) { return 1 }
+            // The outer recorder leaves the hotkey to this one while the file exists.
+            put(join(outer, NESTED), "")
+            put(join(outer, "summary"), "[a separate conversation, not part of this one]")
+            return start(program, .None, p)?
+        }
+        .Ask { profile: .None, question } if p.session.is_none() => {
+            return start([], if question.is_empty() { .None } else { .Some(question.clone()) }, p)?
+        }
+        .Ask { profile, question } => return question_for(profile, question, p.session)?,
+        .List => list(Config.load(config_file())?, p.session),
+        .Setup => {
+            need_terminal()?
+            let s = Screen.new()
+            let cfg = Config.load(config_file())?
+            let done: Result<Option<str>, Trouble> = try wizard(mut cfg, false, mut s)
+            s.end_status()
+            if done is .Ok(x) { if x is .Some(name) {
+                if p.session is .Some(d) { put(join(d, "profile"), name) }
+                ask_startup(mut cfg, mut s)?
+                say("Ready. `a <question>` now asks ${name}.")
+            } else { say("Nothing changed.") } }
+            s.show_cursor()
+            if done is .Err(e) { return say_error(e.text) }
+        }
+        .Startup(want) => {
+            let s = Screen.new()
+            if want.is_empty() {
+                say(if startup_is_on() { "`a` starts with each new window." } else { "`a` does not start by itself. `a --startup on` changes that." })
+                return 0
+            }
+            if want == "on" { startup_on(mut s)? } else { startup_off()? }
+            let cfg = Config.load(config_file())?
+            cfg.set_startup(want == "on")?
+            cfg.save()?
+        }
+        .Permissions => permissions()?,
+        .AddSkill(from) => {
+            if !is_terminal() { fail trouble("--add-skill needs a terminal, because it asks first") }
+            let s = Screen.new()
+            let done: Result<(), Trouble> = try add_skill(std.text.trim_matches(from, "\"'"), home(), mut s)
+            s.end_status()
+            s.show_cursor()
+            done?
+        }
+        .AddMcp(words) => add_mcp(words)?,
+        .Agent { profile, task } => return agent_for(profile, task, p.session)?,
+    }
+    0
+}
+
+const EXPLAIN: str = "Explain what just happened in the last command. If it failed, say why and how to fix it."
+
+// The name of the profile that answers, after the wizard if there is none. None when there is still none, and the user knows why.
+fn pick(profile: Option<str>, mut cfg: Config, session: Option<str>, mut s: Screen) -> Option<str> needs { Win, Posix, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Threads, std.sys.Signals, std.sys.FsSys, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { std.sys.IoError, toml.Error, Trouble } {
+    let name = ""
+    if profile is .Some(n) {
+        if cfg.find(n).is_none() {
+            let known = agents().find_index { a => a.0 == n }
+            if known.is_none() || which(n).is_none() {
+                print_error("a: there is no model or agent named ${n}. Nothing was sent.\n")
+                list(cfg, session)
+                return .None
+            }
+            say("${n} sends this session to its provider.")
+            if known is .Some(i) { cfg.put_profile(n, Profile { command: agents()[i].1.clone() })? }
+        }
+        name = n.clone()
+    } else {
+        let known = current(cfg, session)
+        if known.is_none() {
+            need_terminal()?
+            known = wizard(mut cfg, true, mut s)?
+            if known.is_none() {
+                s.show_cursor()
+                say("No model selected. Nothing was sent.")
+                return .None
+            }
+            ask_startup(mut cfg, mut s)?
+        }
+        name = known ?? ""
+    }
+    if session is .Some(d) { put(join(d, "profile"), name) }
+    cfg.set_last(name)?
+    cfg.save()?
+    .Some(name)
+}
+
+fn shell_of(session: Option<str>) -> Shell needs { Win, Posix, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let path = shell_path(session)
+    Shell { shell: kind_of(path), path, session: session.clone(), own: own_names(session) }
+}
+
+fn agent_for(profile: Option<str>, task: str, session: Option<str>) -> u8 needs { Win, Posix, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Threads, std.sys.Signals, std.sys.FsSys, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks, syntax.Parser } fails { std.sys.IoError, toml.Error, Trouble } {
+    let cfg = Config.load(config_file())?
+    let s = Screen.new()
+    let name = pick(profile, mut cfg, session, mut s)? ?? return 1
+    let context = if session is .Some(d) { get(join(d, "context")) ?? "" } else { "" }
+    let rules = Rules.load(config_file(), session)?
+    let done: Result<str, Trouble> = try open_agent(name, cfg.find(name) ?? Profile {}, shell_of(session), rules, cfg.mcp, context, task, mut s)
+    s.end_status()
+    s.show_cursor()
+    let summary = done?
+    // The recorder keeps this in the session, not every step.
+    if session is .Some(d) { put(join(d, "summary"), summary) }
+    0
+}
+
+fn add_mcp(words: Vec<str>) needs { Win, Posix, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Threads, std.sys.Signals, std.sys.FsSys, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { std.sys.IoError, toml.Error, Trouble } {
+    let (name, server) = server_from(words)?
+    let cfg = Config.load(config_file())?
+    if (cfg.mcp.any { x => x.0 == name }) { fail trouble("there is already an MCP server named ${name}. `a --setup` can turn it off") }
+    let s = Screen.new()
+    s.set_status("Starting ${name}...")
+    let notes: Vec<str> = []
+    let m = Mcp.start([(name.clone(), server.clone())], home(), std.sys.cwd()?, mut notes, mut s)
+    let names = [t.full.clone() for t in m.tools]
+    Mcp.close(move m)
+    s.end_status()
+    s.show_cursor()
+    if names.is_empty() { fail trouble("${if notes.is_empty() { "the server has no tools" } else { notes[0].clone() }}. Nothing was saved") }
+    cfg.add_mcp(name, server)?
+    cfg.save()?
+    say("Added ${name}. The agent asks before it uses one of these tools:")
+    for n in names { hint("  ${n}") }
+}
+
+fn permissions() needs { Win, Posix, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, toml.Error } {
+    let cfg = Config.load(config_file())?
+    for d in cfg.deny { hint("never: ${d}   (change this in ${config_file()})") }
+    // An empty project is every project.
+    let all: Vec<(str, str)> = [("", r.clone()) for r in cfg.allow]
+    for p in cfg.projects { for r in p.1 { all.push((p.0.clone(), r.clone())) } }
+    if all.is_empty() {
+        say("No saved permissions.")
+        return
+    }
+    let rows = [row("", core.plain(x.1), if x.0.is_empty() { "every project" } else { x.0.clone() }) for x in all]
+    if !is_terminal() {
+        for r in rows { print("${r.note}\t${r.text}\n") }
+        return
+    }
+    let s = Screen.new()
+    let picked = check_list("Which permissions do you want to remove?", rows, Vec.filled(rows.len(), false), mut s) ?? []
+    s.show_cursor()
+    if picked.is_empty() {
+        say("Nothing changed.")
+        return
+    }
+    // Read again, because an open agent can have saved a new rule.
+    let cfg = Config.load(config_file())?
+    for i in picked {
+        let (project, rule) = (all[i].0.clone(), all[i].1.clone())
+        let left = if project.is_empty() { cfg.allow.clone() } else { rules_for(cfg.projects, project) }
+        left.retain { r => r != rule }
+        cfg.set_rules(if project.is_empty() { .None } else { .Some(project) }, left)?
+    }
+    cfg.save()?
+    for i in picked { say("Removed: ${rows[i].text}") }
+}
+
+fn question_for(profile: Option<str>, question: str, session: Option<str>) -> u8 needs { Win, Posix, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Threads, std.sys.Signals, std.sys.FsSys, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks, syntax.Parser } fails { std.sys.IoError, toml.Error, Trouble } {
+    let context = if session is .Some(d) { get(join(d, "context")) ?? "" } else { "" }
+    if question.is_empty() && profile.is_none() && context.is_empty() {
+        say("Nothing to explain yet. Run a command first, or type a question.")
+        return 0
+    }
+    let cfg = Config.load(config_file())?
+    let s = Screen.new()
+    let name = pick(profile, mut cfg, session, mut s)? ?? return if profile.is_some() { 1 } else { 0 }
+    if question.is_empty() && profile.is_some() {
+        say("`a <question>` now asks ${name}.")
+        return 0
+    }
+    let p = cfg.find(name) ?? Profile {}
+    let x = shell_of(session)
+    let ask = if question.is_empty() { EXPLAIN } else { question.clone() }
+    let done: Result<str, Trouble> = try answer(mut s, name, p, x, context, ask, .None)
+    let text = ""
+    match done {
+        .Ok(t) => text = t.clone(),
+        .Err(e) => {
+            s.end_status()
+            s.show_cursor()
+            return say_error(e.text)
+        }
+    }
+    let command = suggested(text, x.shell)
+    if wrong_in(command, x, mut s) is .Some(w) {
+        hint("${core.plain(w.what)}. ${name} tries again.")
+        command = .None
+        let second: Result<str, Trouble> = try answer(mut s, name, p, x, context, ask, .Some((text, w)))
+        match second {
+            .Ok(t) => command = suggested(t, x.shell),
+            .Err(e) => {
+                s.end_status()
+                hint(e.text)
+            }
+        }
+        if wrong_in(command, x, mut s) is .Some(w) {
+            hint("This is also wrong: ${core.plain(w.what)}.")
+            command = .None
+        }
+    }
+    s.show_cursor()
+    // The recorder offers this command at the next prompt.
+    if session is .Some(d) { if command is .Some(c) { put(join(d, "suggest"), c) } }
+    0
+}
+
+fn wrong_in(command: Option<str>, x: Shell, mut s: Screen) -> Option<Wrong> needs { Win, Posix, std.os.Libc, syntax.Parser, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Signals, std.sys.FsSys } {
+    let .Some(c) = command else { return .None }
+    s.set_status("Checking the command...")
+    let w = check(c, x, mut s)
+    s.end_status()
+    w
+}
+
+fn need_terminal() needs { Win, Posix } fails { Trouble } {
+    if !is_terminal() { fail Trouble { text: "no model is set up. Run `a --setup` at a prompt first" } }
+}
+
+fn ask_startup(mut cfg: Config, mut s: Screen) needs { Win, Posix, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Threads, std.sys.Signals, std.sys.FsSys, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { std.sys.IoError } {
+    // On Windows, `a` has its own entry in Windows Terminal, and a startup file would open two shells.
+    if on_windows() || cfg.startup.is_some() || startup_is_on() { return }
+    let rows: Vec<Row> = [row("", "Yes", "it then knows what happened before you ask"), row("", "No", "you type `a` to start it")]
+    let n = choose("Start `a` with each new terminal window?", rows, 0, mut s) ?? return
+    cfg.set_startup(n == 0)?
+    cfg.save()?
+    if n != 0 { return }
+    // The model works without this, so an error here must not stop the question.
+    let done: Result<(), Trouble> = try startup_on(mut s)
+    if done is .Err(e) { say(e.text) }
+}
+
+// An open shell keeps its own choice. A new shell starts with the last one used anywhere.
+fn current(cfg: Config, session: Option<str>) -> Option<str> needs { std.sys.Fs } {
+    let name = if session is .Some(d) { get(join(d, "profile")) ?? cfg.last.clone() ?? "" } else { cfg.last.clone() ?? "" }
+    if cfg.find(name).is_some() { .Some(name) } else { .None }
+}
+
+fn list(cfg: Config, session: Option<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let now = current(cfg, session) ?? ""
+    for x in cfg.profiles {
+        let mark = if now == x.0 { "*" } else { " " }
+        let what = x.1.model.clone() ?? std.text.join(x.1.command, " ")
+        print("${mark} @${padded(x.0)} ${if x.1.is_cloud() { "cloud" } else { "local" }}  ${what}\n")
+    }
+    for a in agents() {
+        if cfg.find(a.0).is_none() && which(a.0).is_some() { print("  @${padded(a.0)} cloud  found on this machine\n") }
+    }
+    print("  a --setup adds more.\n")
+}
+
+fn padded(name: str) -> str {
+    let out = ""
+    std.text.push_pad_end(mut out, name, 24, std.text.Char(32))
+    out
+}
+
+fn say_error(text: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("a: ${text}")
+    1
+}
+
+fn start(program: Vec<str>, move question: Option<str>, p: Place) -> u8 needs { Win, Posix, pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Threads, std.sys.Signals, std.sys.FsSys, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, syntax.Parser, std.tasks.Tasks } fails { std.sys.IoError } {
+    if !is_terminal() { return 1 }
+    if run(program, move question, p)? { 0 } else { 1 }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.sys.FsSys, http.DnsLookup, std.os.Libc, Win, Posix, pty.PtySys, std.sys.Threads.Live, std.tasks.PoolTasks, syntax.Parser } {
+        let session = std.sys.Env.var("A_SESSION")
+        // A program that was started in a session, such as an editor, gives this to its own terminals.
+        if session is .Some(d) { if !is_ours(d) { session = .None } }
+        let depth: u64 = 0
+        if session.is_some() { depth = std.text.parse_u64(std.sys.Env.var("A_DEPTH") ?? "") catch { _ => 0u64 } }
+        try { go(std.os.args(), Place { session, depth })? } catch {
+            std.sys.IoError { path, kind } => say_error("${path}: ${kind}"),
+            toml.Error { line, msg, .. } => say_error("cannot read ${config_file()}, line ${line}: ${msg}"),
+            Trouble { text } => say_error(text),
+        }
+    }
+}

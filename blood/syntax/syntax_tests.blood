@@ -1,0 +1,29 @@
+// 2026-12-30
+namespace syntax
+
+// The names of the inner nodes, and each last node as its text.
+fn shown(t: Tree, s: str, i: u64) -> str {
+    let n = t.nodes[i]
+    if n.children.is_empty() { return s[n.start..n.end].clone() }
+    let parts = [shown(t, s, c) for c in n.children]
+    "(${n.kind} ${std.text.join(parts, " ")})"
+}
+
+test "a tree for each shell" {
+    provide { Parser } {
+        let bash = "ls -la | wc -l > 'a b'"
+        let b = parse(bash, false)
+        assert !b.broken
+        assert shown(b, bash, 0) == "(program (redirected_statement (pipeline (command (command_name ls) -la) | (command (command_name wc) -l)) (file_redirect > 'a b')))"
+        let power = "ls -Recurse | sort Length"
+        let p = parse(power, true)
+        assert !p.broken
+        assert shown(p, power, 0) == "(program (statement_list (pipeline (pipeline_chain (command ls (command_elements (command_argument_sep  ) -Recurse (command_argument_sep  ))) | (command sort (command_elements (command_argument_sep  ) Length))))))"
+        assert parse("echo 'open", false).broken
+        assert parse("ls | | x (", true).broken
+        assert !parse("echo gr\u{fc}n", false).broken
+        let deep = "x"
+        for _ in 0..300u64 { deep = "$$(${deep})" }
+        assert parse("echo ${deep}", false).nodes.len() > 900
+    }
+}

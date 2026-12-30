@@ -1,0 +1,295 @@
+// Sets up a model: one on this computer, a download, a server or an agent. The same steps as src/wizard.rs, 2026-12-30.
+namespace app
+
+// The address, the file, its size in units of 0.1 GB, and what to expect.
+const DOWNLOADS: [(str, str, u64, str); 5] = [
+    ("ornith-ai/Ornith-1.5-9B-GGUF", "Ornith-1.5-9B-Q4_K_M", 58, "the best here, but the slowest here. MIT license"),
+    ("LiquidAI/LFM3-1.7B-GGUF", "LFM3-1.7B-Q4_K_M", 11, "good agent, weak answers. Liquid license"),
+    ("unsloth/Qwen3.5-4B-GGUF", "Qwen3.5-4B-Q4_K_M", 27, "small, but a weak agent. Apache 2.0 license"),
+    ("LiquidAI/LFM2.5-8B-A1B-GGUF", "LFM2.5-8B-A1B-Q4_K_M", 52, "good answers, weak agent. Liquid license"),
+    ("lmstudio-community/gemma-4-E4B-it-GGUF", "gemma-4-E4B-it-Q4_K_M", 53, "weak agent. Apache 2.0 license"),
+]
+
+// For gufo, which needs its own package of each model.
+const GUFO_DOWNLOADS: [(str, str, u64, str); 3] = [
+    ("loom-fun/bartowski-Ornith-1.5-9B-loom", "Ornith-1.5-9B", 76, "the best here. MIT license"),
+    ("loom-fun/bartowski-LFM3-1.7B-loom", "LFM3-1.7B", 11, "good agent, weak answers. Liquid license"),
+    ("loom-fun/unsloth-Qwen3.5-4B-loom", "Qwen3.5-4B", 41, "small, but a weak agent. Apache 2.0 license"),
+]
+
+fn download_row(name: str, tenths: u64, note: str) -> Row { row("Suggested", name, "${tenths / 10}.${tenths % 10} GB, ${note}") }
+
+// Gives the profile to use, or None when the user cancels. Saves only on success.
+fn wizard(mut cfg: Config, question_waits: bool, mut s: Screen) -> Option<str> needs { Win, Posix, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Threads, std.sys.Signals, std.sys.FsSys, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { Trouble } {
+    s.set_status("Looking for models and agents...")
+    let results = everything(cfg.model_dirs, mut s)
+    s.end_status()
+    let agents = [f.clone() for f in results.found if f.group is .Agent]
+    let local = [f.clone() for f in results.found if !(f.group is .Agent)]
+    let title = if question_waits { "Set up a model. Your question waits." } else { "Set up a model" }
+    let agent_note = if agents.is_empty() { "none found on this machine" } else { "for slow machines. Sends this session to a provider. ${std.text.join([a.name.clone() for a in agents], ", ")}" }
+    let more = if results.no_runner > 0 { ". ${results.no_runner} more need Ollama to run" } else { "" }
+    let servers = known_servers(home())
+    let mcp_note = if servers.is_empty() { "add one with `a --add-mcp`" } else { "${servers.len()} found. All are off until you select them" }
+    let rows: Vec<Row> = [
+        row("", "Use a local model that you have", "${local.len()} found. Private${more}"),
+        row("", "Download a local model for the built-in \x1b[1;36mA\x1b[0mgent", "from Hugging Face. Private"),
+        row("", "Connect to a model server", "any OpenAI-compatible address"),
+        row("", "Use other agents", agent_note),
+        row("", "Select MCP tools for the built-in agent", mcp_note),
+    ]
+    let start: Vec<bool> = [!local.is_empty(), local.is_empty(), false, false, false]
+    let marks = start.clone()
+    while true {
+        let steps = check_list(title, rows, marks, mut s) ?? return .None
+        marks = [steps.contains(i) for i in 0..rows.len()]
+        let draft = cfg.clone()
+        let first: Option<str> = .None
+        let back = false
+        for step in steps {
+            let done: Result<Option<str>, Trouble> = match step {
+                0 => try use_local(mut draft, local, mut s),
+                1 => try use_download(mut draft, mut s),
+                2 => try use_server(mut draft, mut s),
+                3 => try use_agents(mut draft, agents, mut s),
+                _ => try use_mcp(mut draft, servers, mut s),
+            }
+            match done {
+                .Ok(x) => if x is .Some(name) {
+                    // The MCP step has no name.
+                    if first.is_none() && !name.is_empty() { first = .Some(name.clone()) }
+                } else { back = true },
+                .Err(e) => {
+                    s.end_status()
+                    say("\x1b[31m${e.text}\x1b[0m")
+                    back = true
+                }
+            }
+            if back { break }
+        }
+        if back { continue }
+        cfg = move draft
+        if first.is_none() { first = cfg.last.clone() }
+        let name = first ?? ""
+        let known = cfg.find(name).is_some()
+        if known { cfg.set_last(name) catch { e => fail io_trouble(e) } }
+        cfg.save() catch { e => fail io_trouble(e) }
+        if known { return .Some(name) }
+        say("The tools are saved. Now set up a model.")
+        marks = start.clone()
+    }
+    .None
+}
+
+fn added(mut cfg: Config, name: str, p: Profile) -> Option<str> fails { Trouble } { .Some(cfg.add(name, p) catch { e => fail io_trouble(e) }) }
+
+// Marks which servers are on. None means back.
+fn use_mcp(mut cfg: Config, known: Vec<(str, Server)>, mut s: Screen) -> Option<str> needs { Win, Posix, std.os.Libc, std.sys.Stdio } fails { Trouble } {
+    let all = [(x.0.clone(), x.1.clone()) for x in cfg.mcp if x.1.from.is_none()]
+    for k in known { if !(all.any { a => a.0 == k.0 }) { all.push((k.0.clone(), k.1.clone())) } }
+    if all.is_empty() { fail Trouble { text: "No MCP server found. Add one with `a --add-mcp <name> <command or address>`." } }
+    let rows: Vec<Row> = []
+    let marks: Vec<bool> = []
+    for x in all {
+        // Only the program or the host, because the rest can have a key in it.
+        let what = if x.1.url is .Some(u) { host_of(u) } else if x.1.command.is_empty() { "" } else { x.1.command[0].clone() }
+        let from = if x.1.from is .Some(f) { "from ${f}" } else { "added by you" }
+        rows.push(row("", x.0, "${what}   ${from}"))
+        marks.push(cfg.mcp.any { c => c.0 == x.0 && !c.1.off })
+    }
+    rows.push(row("", "None", "turn all of them off"))
+    marks.push(false)
+    let picked = check_list("Which MCP servers can the agent use?", rows, marks, mut s) ?? return .None
+    let none = picked.contains(all.len())
+    for i in 0..all.len() { cfg.set_mcp(all[i].0, all[i].1.from, none || !picked.contains(i)) catch { e => fail io_trouble(e) } }
+    .Some("")
+}
+
+// "https://host" of a longer address.
+fn host_of(url: str) -> str {
+    let parts = url.split("/")
+    std.text.join(parts.slice(0, std.num.min(parts.len(), 3)), "/")
+}
+
+fn use_local(mut cfg: Config, local: Vec<Found>, mut s: Screen) -> Option<str> needs { Win, Posix, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Threads, std.sys.Signals, std.sys.FsSys, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { Trouble } {
+    if local.is_empty() { fail Trouble { text: "No local model found. You can download one." } }
+    let rows = [row(if f.group is .Running { "Ready now" } else { "On this machine" }, f.name, f.note) for f in local]
+    let i = choose("Choose a local model", rows, 0, mut s) ?? return .None
+    let p = local[i].profile.clone()
+    if local[i].lm_studio_file is .Some(file) {
+        let url = p.url ?? ""
+        start_server("LM Studio", p, mut s)?
+        let (status, body, why) = page("${url}/models", "", 10, mut s)?
+        if status != 200 { fail Trouble { text: "LM Studio does not answer: ${why}" } }
+        p.model = match_id(ids_of(body), file)
+        if p.model.is_none() { fail Trouble { text: "LM Studio does not list this model" } }
+    } else if !p.start.is_empty() && p.start[0] == "llama-server" {
+        let _ = install("llama-server", mut s)?
+    }
+    added(mut cfg, local[i].name, p)?
+}
+
+// Starts the server of a profile and waits until it answers.
+fn start_server(name: str, p: Profile, mut s: Screen) needs { Win, Posix, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Threads, std.sys.Signals, std.sys.FsSys, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { Trouble } {
+    let job = chat(name, p, [], "", 0)?
+    job.only_start = true
+    let out = Printer.new(name)
+    follow(mut s, mut out, move job)?
+}
+
+fn use_download(mut cfg: Config, mut s: Screen) -> Option<str> needs { Win, Posix, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Threads, std.sys.Signals, std.sys.FsSys, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { Trouble } {
+    let engines: Vec<Row> = []
+    if gufo_runs_on(cpu(mut s)) { engines.push(row("", "gufo", "the fastest for the GPU of this computer")) }
+    engines.push(row("", "llama.cpp", "has the most models"))
+    if which("flm").is_some() { engines.push(row("", "FastFlowLM", "uses the NPU, so the GPU stays free")) }
+    while true {
+        // One possible engine is not a question.
+        let i = if engines.len() == 1 { 0u64 } else { choose("Which engine runs the model?", engines, 0, mut s) ?? return .None }
+        let done = match engines[i].text {
+            "gufo" => gufo_download(mut cfg, mut s)?,
+            "FastFlowLM" => flm_download(mut cfg, mut s)?,
+            _ => llama_download(mut cfg, mut s)?,
+        }
+        if done.is_some() || engines.len() == 1 { return done }
+    }
+    .None
+}
+
+fn gufo_download(mut cfg: Config, mut s: Screen) -> Option<str> needs { Win, Posix, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Threads, std.sys.Signals, std.sys.FsSys, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { Trouble } {
+    let rows = [download_row(d.1, d.2, d.3) for d in GUFO_DOWNLOADS]
+    let i = choose("Download a model for gufo", rows, 0, mut s) ?? return .None
+    let id = GUFO_DOWNLOADS[i].0.clone()
+    show_run(install("gufo", mut s)?, ["model", "install", id.clone()], mut s)?
+    added(mut cfg, GUFO_DOWNLOADS[i].1, gufo_profile(id))?
+}
+
+fn flm_download(mut cfg: Config, mut s: Screen) -> Option<str> needs { Win, Posix, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Threads, std.sys.Signals, std.sys.FsSys, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { Trouble } {
+    let flm = which("flm") ?? "flm"
+    let c = std.sys.command(flm)
+    c.args = ["list", "--filter", "not-installed", "--json"]
+    s.set_status("Asking FastFlowLM for its models...")
+    let found = flm_models(from_brace(output(c, 60, mut s) ?? ""), false)
+    s.end_status()
+    // Above about 10 GB, a model is too slow for this.
+    found.retain { f => f.size < 10_000_000_000 }
+    found.sort_by_key { f => f.size }
+    if found.is_empty() { fail Trouble { text: "FastFlowLM lists no more models" } }
+    let i = choose("Download a model for FastFlowLM", [row("", f.name, f.note) for f in found], 0, mut s) ?? return .None
+    show_run(flm, ["pull", found[i].name.clone()], mut s)?
+    added(mut cfg, found[i].name, found[i].profile)?
+}
+
+fn llama_download(mut cfg: Config, mut s: Screen) -> Option<str> needs { Win, Posix, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Threads, std.sys.Signals, std.sys.FsSys, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { Trouble } {
+    while true {
+        let rows = [download_row(d.1, d.2, d.3) for d in DOWNLOADS]
+        rows.push(row("More", "Search Hugging Face...", ""))
+        let i = choose("Download a local model", rows, 0, mut s) ?? return .None
+        let (repo, build) = if i < DOWNLOADS.len() {
+            s.set_status("Looking for ${DOWNLOADS[i].1}...")
+            let all = builds_of(DOWNLOADS[i].0, mut s)?
+            s.end_status()
+            let at = all.find_index { b => b.name == DOWNLOADS[i].1 } ?? fail Trouble { text: "this file is no longer available" }
+            (DOWNLOADS[i].0.clone(), all[at].clone())
+        } else {
+            let found = search_download(mut s)?
+            found ?? continue
+        }
+        say("Saving to ~/.models. Ctrl+C stops, and the next try continues. (${gb(build.size())} GB)")
+        let _ = install("llama-server", mut s)?
+        let file = get_model(repo, build, mut s)?
+        return added(mut cfg, build.name, gguf_profile(file))?
+    }
+    .None
+}
+
+fn search_download(mut s: Screen) -> Option<(str, Build)> needs { Win, Posix, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Threads, std.sys.Signals, std.sys.FsSys, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { Trouble } {
+    let text = line("Search Hugging Face:", false, mut s) ?? return .None
+    s.set_status("Searching...")
+    let hits = search_hub(text, mut s)?
+    s.end_status()
+    if hits.is_empty() {
+        say("Nothing found for \"${text}\".")
+        return .None
+    }
+    let i = choose("Results for \"${text}\"", [row("", h.0, "${h.1} downloads") for h in hits], 0, mut s) ?? return .None
+    let repo = hits[i].0.clone()
+    s.set_status("Looking for the files...")
+    let builds = builds_of(repo, mut s)?
+    s.end_status()
+    if builds.is_empty() {
+        say("That page has no file that we can use.")
+        return .None
+    }
+    let start = usual(builds)
+    let rows: Vec<Row> = []
+    for n in 0..builds.len() { rows.push(row("", builds[n].name, "${gb(builds[n].size())} GB${if n == start { ", the usual choice" } else { "" }}")) }
+    let i = choose("Choose a size", rows, start, mut s) ?? return .None
+    .Some((repo, builds[i].clone()))
+}
+
+fn use_server(mut cfg: Config, mut s: Screen) -> Option<str> needs { Win, Posix, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Threads, std.sys.Signals, std.sys.FsSys, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { Trouble } {
+    let text = line("Server address:", false, mut s) ?? return .None
+    let url = server_url(text)
+    let key: Option<str> = .None
+    let ids: Vec<str> = []
+    while true {
+        let real = real_key(key)?
+        s.set_status("Asking ${url} for its models...")
+        let more = if real is .Some(k) { "header = \"Authorization: Bearer ${quoted(k)}\"\n" } else { "" }
+        let (status, body, why) = page("${url}/models", more, 15, mut s)?
+        s.end_status()
+        if status >= 200 && status < 300 {
+            ids = ids_of(body)
+            break
+        }
+        if status != 401 && status != 403 { fail Trouble { text: "${url} does not answer: ${if status == 0 { why } else { "status ${status}" }}" } }
+        if key.is_some() { say("The server did not accept that key.") }
+        key = line("API key, or $$NAME of an environment variable:", true, mut s)
+        if key.is_none() { return .None }
+    }
+    let chat = [i.clone() for i in ids if is_chat(i)]
+    if !chat.is_empty() { ids = chat }
+    let model = ""
+    if ids.is_empty() {
+        model = line("The server lists no models. Model name:", false, mut s) ?? return .None
+    } else if ids.len() == 1 { model = ids[0].clone() } else {
+        let i = choose("Choose a model", [row("", i, "") for i in ids], 0, mut s) ?? return .None
+        model = ids[i].clone()
+    }
+    if key is .Some(k) { if !k.starts_with("$$") { say("The key is saved as plain text in ${config_file()}.") } }
+    added(mut cfg, model, Profile { url: .Some(url), model: .Some(model.clone()), key: key.clone() })?
+}
+
+// "localhost:8000" becomes "http://localhost:8000/v1".
+fn server_url(text: str) -> str {
+    let t = text.trim()
+    for end in ["/", "/chat/completions", "/models"] { while t.ends_with(end) { t = t[0..(t.len() - end.len())].clone() } }
+    let full = if t.contains("://") { t } else if is_local(t) { "http://${t}" } else { "https://${t}" }
+    let at = try { full.find("://")? + 3 } catch { std.NotFound {} => 0u64 }
+    if full[at..full.len()].contains("/") { full } else { "${full}/v1" }
+}
+
+fn use_agents(mut cfg: Config, found: Vec<Found>, mut s: Screen) -> Option<str> needs { Win, Posix, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Threads, std.sys.Signals, std.sys.FsSys, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { Trouble } {
+    if found.is_empty() { fail Trouble { text: "No agent found. These are supported: ${std.text.join([a.0.clone() for a in agents()], ", ")}." } }
+    let marks = [found.len() == 1 for _ in found]
+    let picked = check_list("Choose agents", [row("", a.name, a.note) for a in found], marks, mut s) ?? return .None
+    let first: Option<str> = .None
+    for i in picked {
+        let name = found[i].name.clone()
+        s.set_status("Asking ${name} for its models...")
+        let models = agent_models(name, mut s)
+        s.end_status()
+        let rows: Vec<Row> = [row("", "Its own default", "")]
+        for m in models { rows.push(row("", m, "")) }
+        rows.push(row("", "Another model...", "type the name"))
+        let m = choose("Model for ${name}", rows, 0, mut s) ?? return .None
+        let model: Option<str> = .None
+        if m > models.len() {
+            model = .Some(line("Model name:", false, mut s) ?? return .None)
+        } else if m > 0 { model = .Some(models[m - 1].clone()) }
+        let p = agent_profile(name, model) ?? fail Trouble { text: "unknown agent" }
+        cfg.put_profile(name, p) catch { e => fail io_trouble(e) }
+        if first.is_none() { first = .Some(name) }
+    }
+    first
+}

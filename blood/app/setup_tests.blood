@@ -1,0 +1,256 @@
+// The same cases as the tests in src/ui.rs, find.rs, fetch.rs, startup.rs, wizard.rs, config.rs and mcp.rs, 2026-12-30.
+namespace app
+
+fn press(mut l: List, keys: Vec<Press>) -> Option<Vec<u64>> {
+    let out: Option<Vec<u64>> = .None
+    for k in keys { out = if l.key(k) is .Take(all) { .Some(all.clone()) } else { .None } }
+    out
+}
+
+fn three() -> Vec<Row> { [row("H", t, "note") for t in ["alpha", "beta", "gamma"]] }
+
+test "a filter and then enter gives the original index" {
+    let l = List { title: "t", rows: three() }
+    assert press(mut l, [.Char('g'), .Char('a'), .Char('m'), .Enter]) == .Some([2])
+}
+
+test "enter with nothing checked takes the current row" {
+    let l = List { title: "t", rows: three(), marks: .Some([false, false, false]) }
+    assert press(mut l, [.Down, .Enter]) == .Some([1])
+    assert press(mut l, [.Char(' '), .Down, .Char(' '), .Enter]) == .Some([1, 2])
+}
+
+test "a frame never wraps or leaves the screen" {
+    let rows: Vec<Row> = []
+    for i in 0..50 { rows.push(row("H", "model ${i}", "x".repeat(200))) }
+    for at in [0u64, 25, 49] {
+        let l = List { title: "t", rows: rows.clone(), at }
+        let f = l.frame(60, 20)
+        assert f.len() < 20
+        assert f.all { s => visible(s) < 60 }
+        assert f.any { s => s.contains("> model ${at}${OFF}") }
+    }
+}
+
+test "arrow keys of all terminals move the list" {
+    assert meaning(.Other, "\x1b[A") == .Up
+    assert meaning(.Other, "\x1bOB") == .Down
+    assert meaning(.Other, "\x1b[6~") == .PageDown
+    assert meaning(.Ctrl('c'), "\x03") == .Stop
+}
+
+fn put_in(root: str, name: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError, std.NotFound } {
+    let f = join(root, name)
+    std.sys.Fs.make_dir_all(std.path.parent_in(std.path.host_flavor(), f)?)?
+    save(f, text)?
+}
+
+fn names_of(r: Results) -> Vec<str> {
+    let n = [f.name.clone() for f in r.found]
+    n.sort()
+    n
+}
+
+// Traces: ASK-PROFILE-DETECT
+test "finds gguf files and skips other models" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let d = dir.path().clone()
+        put_in(d, ".models/tiny-Q4_0.gguf", "12345")?
+        put_in(d, ".models/big-00001-of-00002.gguf", "x")?
+        put_in(d, ".models/big-00002-of-00002.gguf", "x")?
+        put_in(d, ".models/mmproj-tiny.gguf", "x")?
+        put_in(d, "hub/models--o--m/snapshots/abc/m-Q8_0.gguf", "x")?
+        put_in(d, "hub/models--o--m/snapshots/abc/model.safetensors", "x")?
+        let r = Results {}
+        gguf_folders([(".models", join(d, ".models")), ("Hugging Face", join(d, "hub"))], mut r)
+        assert names_of(r) == ["big-00001-of-00002", "m-Q8_0", "tiny-Q4_0"]
+        assert r.found[0].profile.start.contains("-m")
+    }
+}
+
+// Traces: ASK-PROFILE-DETECT
+test "finds ollama models from manifests" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let d = dir.path().clone()
+        let m = "{\"layers\":[{\"size\":1500000000},{\"size\":500000000}]}"
+        put_in(d, "manifests/registry.ollama.ai/library/qwen3/4b", m)?
+        put_in(d, "manifests/registry.ollama.ai/me/mine/latest", m)?
+        put_in(d, "manifests/registry.ollama.ai/library/nomic-embed-text/latest", m)?
+        let r = Results {}
+        ollama(d, true, mut r)
+        assert names_of(r) == ["me/mine:latest", "qwen3:4b"]
+        assert r.found[0].size == 2_000_000_000
+        let none = Results {}
+        ollama(d, false, mut none)
+        assert none.found.is_empty() && none.no_runner == 2
+    }
+}
+
+// Traces: ASK-PROFILE-DETECT
+test "finds lm studio models in the folder from its settings" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let d = dir.path().clone()
+        put_in(d, ".lmstudio/settings.json", "{\"downloadsFolder\":${std.json.encode(join(d, "elsewhere"))}}")?
+        put_in(d, "elsewhere/LiquidAI/LFM3-1.7B-GGUF/LFM3-1.7B-Q8_0.gguf", "x")?
+        let r = Results {}
+        lm_studio(d, true, mut r)
+        assert names_of(r) == ["LFM3-1.7B-Q8_0"]
+        assert r.found[0].lm_studio_file == .Some("LiquidAI/LFM3-1.7B-GGUF/LFM3-1.7B-Q8_0.gguf")
+    }
+}
+
+// Traces: ASK-PROFILE-DETECT
+test "a running flm server shows only installed models" {
+    let on_disk: Vec<Found> = [installed("gemma3:4b", "FastFlowLM", 45, "u", ["flm", "serve", "gemma3:4b"])]
+    let found: Vec<Found> = []
+    for n in ["gemma3:4b", "qwen3:8b"] {
+        let f = installed(n, "FastFlowLM", 0, "u", [])
+        f.group = .Running
+        f.note = "FastFlowLM"
+        found.push(f)
+    }
+    keep_installed_flm(mut found, on_disk)
+    assert found.len() == 1 && found[0].group is .Running && found[0].profile.start.len() == 3
+    let none: Vec<Found> = []
+    keep_installed_flm(mut none, on_disk)
+    assert none[0].group is .Installed
+}
+
+test "the model option goes before the other options" {
+    let c = (agent_profile("codex", .Some("m1")) ?? Profile {}).command
+    assert c.slice(0, 4) == ["codex", "exec", "-m", "m1"]
+    assert c[c.len() - 1] == "-"
+    assert agent_profile("unknown", .None).is_none()
+}
+
+test "matches a file to the lm studio id" {
+    let ids: Vec<str> = ["google/gemma-4-e4b", "qwen/qwen3.6-35b-a3b", "unsloth/qwen3.6-35b-a3b", "lfm3-1.7b"]
+    assert match_id(ids, "lmstudio-community/gemma-4-E4B-it-GGUF/gemma-4-E4B-it-Q4_K_M.gguf") == .Some("google/gemma-4-e4b")
+    assert match_id(ids, "unsloth/Qwen3.6-35B-A3B-GGUF/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf") == .Some("unsloth/qwen3.6-35b-a3b")
+    assert match_id(ids, "LiquidAI/LFM3-1.7B-GGUF/LFM3-1.7B-Q8_0.gguf") == .Some("lfm3-1.7b")
+    assert match_id(ids, "x/other/other.gguf").is_none()
+}
+
+// Traces: ASK-ENGINE
+test "gufo and flm show only installed chat models" {
+    let g = gufo_models(json_of("{\"models\":[{\"id\":\"loom-fun/bartowski-Ornith-1.5-9B-loom\",\"status\":\"installed\"},{\"id\":\"qwen3-tts\",\"status\":\"installed\"},{\"id\":\"qwen27-q4\",\"status\":\"available\"}]}"))
+    assert g.len() == 1 && g[0].name == "bartowski-Ornith-1.5-9B" && g[0].profile.start[0] == "gufo"
+    let f = flm_models(json_of("{\"models\":[{\"name\":\"gemma3:4b\",\"installed\":true,\"footprint\":4.5,\"details\":{\"family\":\"gemma3\"}},{\"name\":\"embed-gemma:300m\",\"installed\":true,\"details\":{\"family\":\"gemma-embedding\"}},{\"name\":\"qwen3:8b\",\"installed\":false,\"details\":{\"family\":\"qwen3\"}}]}"), true)
+    assert f.len() == 1 && f[0].name == "gemma3:4b" && f[0].size == 4_500_000_000
+}
+
+fn file(p: str, n: u64) -> str { "{\"path\":\"${p}\",\"size\":${n},\"lfs\":{\"oid\":\"aa\"}}" }
+
+test "groups split files and selects the usual build" {
+    let all: Vec<str> = [file("m-Q8_0.gguf", 80), file("m-Q4_K_M.gguf", 40), file("mmproj-m.gguf", 1), file("../evil.gguf", 1), file("big/m-F16-00001-of-00002.gguf", 100), file("big/m-F16-00002-of-00002.gguf", 60), "{\"path\":\"README.md\",\"size\":5}"]
+    let b = parse_builds(json_of("[${std.text.join(all, ",")}]"), "o/m", "https://h")
+    assert [x.name.clone() for x in b] == ["m-Q4_K_M", "m-Q8_0", "big/m-F16"]
+    assert [x.size() for x in b] == [40, 80, 160]
+    assert usual(b) == 0
+    assert b[2].files.len() == 2 && b[2].files[0].url == "https://h/o/m/resolve/main/big/m-F16-00001-of-00002.gguf"
+}
+
+// Traces: ASK-ENGINE
+test "gufo is offered only for its processors" {
+    for c in ["AMD Ryzen AI 9 HX PRO 370 w/ Radeon 890M", "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S"] { assert gufo_runs_on(c) }
+    for c in ["AMD Ryzen AI 7 350 w/ Radeon 860M", "AMD Ryzen 9 7950X 16-Core Processor", "Intel(R) Core(TM) Ultra 9 285K", ""] { assert !gufo_runs_on(c) }
+}
+
+// Traces: ASK-STARTUP
+test "on and off leave the other text as it was" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let f = join(join(dir.path(), "new"), "profile")
+        let block = powershell_block("/opt/a", "")
+        let wide: Vec<u8> = encode_file("Set-Alias \u{e9} ls\r\n", true)
+        let accent = std.bytes.of_str("caf")
+        for x in [0xe9u8, 13, 10] { accent.push(x) }
+        let mark: Vec<u8> = [0xef, 0xbb, 0xbf, 'a', 13, 10, 'b', 13, 10]
+        let olds: Vec<Vec<u8>> = [std.bytes.of_str("alias x=y\n"), std.bytes.of_str("no line end"), mark, accent, wide, std.bytes.of_str("# c\nusing namespace System\nls\n")]
+        std.sys.Fs.make_dir_all(join(dir.path(), "new"))?
+        for old in olds {
+            std.sys.Fs.write_atomic(f, old)?
+            assert change_file(f, .Some((block.clone(), false)))?
+            assert !change_file(f, .Some((block.clone(), false)))?
+            assert decode_file(std.sys.Fs.read(f)?).0.split(START).len() == 2
+            assert change_file(f, .None)?
+            assert std.sys.Fs.read(f)? == old
+        }
+        std.sys.Fs.remove(f)?
+        assert change_file(f, .Some((block.clone(), false)))?
+        assert change_file(f, .None)?
+        assert !is_file(f)
+    }
+}
+
+// Traces: ASK-STARTUP
+test "the lines go to a legal place" {
+    assert with_block("ls\r\n", "a\nb\n") == "a\r\nb\r\nls\r\n"
+    assert with_block("# c\nusing namespace System\nls\n", "a\n") == "# c\nusing namespace System\na\nls\n"
+    assert with_block("${BOM}ls", "a\n") == "${BOM}a\nls"
+    assert (try without_block("${START}\nls\n")) is .Err(_)
+}
+
+test "short addresses become full" {
+    assert server_url("localhost:8000") == "http://localhost:8000/v1"
+    assert server_url("192.168.1.5:1234/") == "http://192.168.1.5:1234/v1"
+    assert server_url("api.openai.com") == "https://api.openai.com/v1"
+    assert server_url("https://openrouter.ai/api/v1/") == "https://openrouter.ai/api/v1"
+    assert server_url("http://h:1/v1/chat/completions") == "http://h:1/v1"
+}
+
+test "names are short" {
+    assert slug("LiquidAI/LFM3-1.7B-GGUF/LFM3-1.7B-Q8_0.gguf") == "lfm3-1.7b"
+    assert slug("gemma-4-E4B-it-Q4_K_M.gguf") == "gemma-4-e4b"
+    assert slug("Qwen3.6-35B-A3B-UD-Q4_K_M.gguf") == "qwen3.6-35b-a3b"
+    assert slug("gemma3:4b") == "gemma3-4b"
+    assert slug("claude") == "claude"
+    assert slug("gguf") == "model"
+}
+
+test "the same name with a different model gets a number" {
+    let c = Config {}
+    assert c.add("m", Profile { url: .Some("a") })? == "m"
+    assert c.add("m", Profile { url: .Some("b") })? == "m-2"
+    assert c.add("m", Profile { url: .Some("a") })? == "m"
+}
+
+test "a changed profile loses its old values" {
+    let c = Config {}
+    c.put_profile("m", Profile { url: .Some("a"), key: .Some("k") })?
+    c.put_profile("m", Profile { command: ["x"] })?
+    assert !c.text.contains("key") && !c.text.contains("url") && c.text.contains("command = [\"x\"]")
+}
+
+// Traces: ASK-MCP
+test "finds the servers of other agents" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let d = dir.path().clone()
+        put_in(d, ".claude.json", r#"{"mcpServers":{"a":{"type":"stdio","command":"npx","args":["-y","x"],"env":{"K":"v"}},"w":{"type":"http","url":"https://h/mcp","headers":{"X":"y"}}}}"#)?
+        put_in(d, ".codex/config.toml", "[mcp_servers.a]\ncommand='other'\n[mcp_servers.c]\nurl='https://c'\nbearer_token_env_var='TOK'\n")?
+        put_in(d, ".config/opencode/opencode.json", r#"{"mcp":{"o":{"type":"local","command":["bun","s"],"environment":{"E":"1"}}}}"#)?
+        let k = known_servers(d)
+        assert [x.0.clone() for x in k] == ["a", "w", "c", "o"]
+        assert k[0].1.command == ["npx", "-y", "x"] && k[0].1.from == .Some("claude") && k[0].1.env == [("K", "v")]
+        assert k[2].1.headers == [("Authorization", "Bearer $${TOK}")]
+        assert k[3].1.command == ["bun", "s"] && k[3].1.env == [("E", "1")]
+    }
+}
+
+test "a selected server from another agent is only a link" {
+    let c = Config {}
+    c.set_mcp("k s", .Some("claude"), false)?
+    c.set_mcp("other", .Some("codex"), true)?
+    assert c.text.contains("from = \"claude\"") && !c.text.contains("codex")
+    c.set_mcp("k s", .Some("claude"), true)?
+    assert c.text.contains("off = true") && c.mcp[0].1.off
+}

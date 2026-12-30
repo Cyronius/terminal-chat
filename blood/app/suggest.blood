@@ -1,0 +1,40 @@
+// The one command in an answer, also when it is wrong: `check` decides about that. The rest of src/suggest.rs, 2026-12-30.
+namespace app
+
+fn built_in() -> Vec<str> {
+    [
+        "cd", "echo", "export", "unset", "source", ".", "alias", "unalias", "type", "command", "history", "jobs", "fg", "bg", "kill", "wait", "ulimit", "umask", "set", "shopt", "setopt", "printf",
+        "read", "test", "[", "true", "false", "pwd", "pushd", "popd", "dirs", "eval", "exec", "hash", "time", "disown",
+    ]
+}
+
+fn suggested(answer: str, shell: Kind) -> Option<str> needs { syntax.Parser, std.sys.Fs, std.sys.Env } {
+    if shell is .Other { return .None }
+    let found = core.marked_commands(answer)
+    if !found.is_empty() { return core.only_one(found) }
+    let line = answer.trim().clone()
+    if line.lines().len() != 1 || (line.ends_with(".") || line.ends_with("?") || line.ends_with("!") || line.ends_with(":")) || core.has_upper_start(line) && !is_cmdlet(line) { return .None }
+    let .Some(command) = core.only_one([line]) else { return .None }
+    // Without a mark, the answer must look like a command in all its parts.
+    let p = parse_command(command, shell)
+    if !p.is_whole() { return .None }
+    for name in p.programs() {
+        let known = has_any(name, "/\\&") || which(name).is_some() || (if shell is .PowerShell { is_cmdlet(name) || is_alias(name) } else { built_in().contains(name) })
+        if !known { return .None }
+    }
+    .Some(command)
+}
+
+fn is_alias(name: str) -> bool { aliases().any { a => a.0 == name.ascii_lower_str() } }
+
+// "Get-ChildItem", with or without its arguments.
+fn is_cmdlet(line: str) -> bool {
+    let word = line.split(" ")[0].clone()
+    let at = word.find("-") catch { _ => return false }
+    for half in [word[0..at].clone(), word[(at + 1)..word.len()].clone()] {
+        let all = std.bytes.of_str(half)
+        if half.is_empty() || all[0] < 'A' || all[0] > 'Z' { return false }
+        for b in all { if !(b >= '0' && b <= '9' || b >= 'A' && b <= 'Z' || b >= 'a' && b <= 'z') { return false } }
+    }
+    true
+}

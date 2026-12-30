@@ -1,0 +1,61 @@
+// The syntax tree of a command, with the same C parsers as the Rust program, 2026-12-30.
+namespace syntax
+
+pub shareable extern service Parser {
+    fn tree(powershell: i32, text: [u8], mut out: [u8]) -> u64 = "a_syntax_tree";
+}
+
+pub struct Node {
+    pub kind: str,
+    pub named: bool,
+    pub start: u64,
+    pub end: u64,
+    // Their places in the list of all nodes.
+    pub children: Vec<u64>,
+}
+
+// The first node is the root. An empty list means that there is no tree.
+pub struct Tree { pub nodes: Vec<Node>, pub broken: bool }
+
+pub fn parse(command: str, powershell: bool) -> Tree needs { Parser } {
+    let text = std.bytes.of_str(command)
+    let buf: Vec<u8> = Vec.filled(64 * (text.len() + 64), 0u8)
+    let n = read(text, powershell, mut buf)
+    if n > buf.len() {
+        buf = Vec.filled(n, 0u8)
+        n = read(text, powershell, mut buf)
+    }
+    let t = Tree { nodes: [], broken: true }
+    if n == 0 { return t }
+    t.broken = buf[0] != 0
+    // The nodes that still wait for children, with the number that is missing.
+    let open: Vec<(u64, u64)> = []
+    let at: u64 = 1
+    while at < n {
+        let count = number(buf, at + 9)
+        let len = buf[at + 13].to_u64()
+        let kind = ""
+        for i in 0..len { kind.push_scalar(std.text.Char(buf[at + 14 + i].to_u32())) }
+        let me = t.nodes.len()
+        t.nodes.push(Node { kind, named: buf[at] != 0, start: number(buf, at + 1), end: number(buf, at + 5), children: [] })
+        if !open.is_empty() {
+            let last = open.len() - 1
+            t.nodes[open[last].0].children.push(me)
+            open[last] = (open[last].0, open[last].1 - 1)
+        }
+        if count > 0 { open.push((me, count)) }
+        while !open.is_empty() && open[open.len() - 1].1 == 0 { open.truncate(open.len() - 1) }
+        at += 14 + len
+    }
+    t
+}
+
+fn number(b: Vec<u8>, at: u64) -> u64 {
+    b[at].to_u64() + b[at + 1].to_u64() * 0x100 + b[at + 2].to_u64() * 0x1_0000 + b[at + 3].to_u64() * 0x100_0000
+}
+
+fn read(text: [u8], powershell: bool, mut buf: Vec<u8>) -> u64 needs { Parser } {
+    let size = buf.len()
+    let all: [u8] = buf.slice_mut(0, size)
+    Parser.tree(if powershell { 1 } else { 0 }, text, mut all)
+}

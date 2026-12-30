@@ -11,12 +11,12 @@ pub fn main() fails { std.sys.IoError } {
             // An earlier question: the command, a line break, and its recorded answer.
             let parts = line.splitn("\n", 2)
             if parts.len() == 2 {
-                t.add(core.Entry { cmd: parts[0].clone(), exit: .Some(0), output: parts[1].clone() })
+                let _ = t.add(core.Entry { cmd: parts[0].clone(), exit: .Some(0), output: parts[1].clone() })
                 continue
             }
             let o = s.run(line)
-            t.add(core.Entry { cmd: line.clone(), exit: .Some(o.code), output: "${o.text}${o.errors}".trim_end() })
+            let _ = t.add(core.Entry { cmd: line.clone(), exit: .Some(o.code), output: "${o.text}${o.errors}".trim_end() })
         }
-        std.sys.Stdio.write_out(t.render())?
+        std.sys.Stdio.write_out(t.render(.None))?
     }
 }

@@ -20,7 +20,7 @@ pub struct Session {
 pub fn Session.open(scene: Scene) -> Session { Session { shell: Shell.open(scene), known: core.Timeline.new() } }
 
 // Exactly what the real `a` gives to the model.
-pub fn Session.known(s: Session) -> str { s.known.render() }
+pub fn Session.known(s: Session) -> str { s.known.render(.None) }
 
 pub fn Session.prompt(s: Session) -> str {
     let cwd = s.shell.cwd
@@ -47,7 +47,7 @@ pub fn Session.enter(mut s: Session, line: str) {
     if core.is_clear(text) { s.lines.clear() }
     s.show(.Output, out.text)
     s.show(if out.code == 0 { .Output } else { .Error }, out.errors)
-    s.known.add(core.Entry { cmd: line.trim(), exit: .Some(out.code), output: "${out.text}${out.errors}".trim_end() })
+    let _ = s.known.add(core.Entry { cmd: line.trim(), exit: .Some(out.code), output: "${out.text}${out.errors}".trim_end() })
 }
 
 priv fn Session.ask(mut s: Session, question: str) {
@@ -68,7 +68,7 @@ priv fn Session.ask(mut s: Session, question: str) {
     let answer = "${NAME}: ${r.answer}"
     s.show(.Answer, answer)
     s.show(.Note, if r.question == q { "(recorded answer)" } else if r.question.is_empty() { "(recorded answer to `a`)" } else { "(recorded answer to `a ${r.question}`)" })
-    s.known.add(core.Entry { cmd, exit: .Some(0), output: answer })
+    let _ = s.known.add(core.Entry { cmd, exit: .Some(0), output: answer })
     s.offer = core.suggested(r.answer) ?? ""
 }
 
@@ -95,7 +95,7 @@ fn wants(question: str, words: [str]) -> bool {
 // The recorded answer for this situation and this question.
 fn recall(s: Session, q: str) -> Option<Recorded> {
     if !on_topic(q) { return .None }
-    let all = s.known.render()
+    let all = s.known.render(.None)
     let last = last_output(all)
     let fix = wants(q, ["fix", "solve", "repair", "how"])
     match s.shell.scene {
@@ -135,7 +135,7 @@ fn last_output(all: str) -> str {
 // The next step of the story, for the button and for a question without an answer.
 pub fn next(s: Session) -> str {
     if !s.offer.is_empty() { return s.offer.clone() }
-    let all = s.known.render()
+    let all = s.known.render(.None)
     let last = last_output(all)
     match s.shell.scene {
         .Script => {

@@ -1,0 +1,55 @@
+// The same cases as the test in src/ui.rs, 2026-12-30.
+namespace core
+
+// The lines on a screen of 20 columns. A line that only the terminal broke is still one line, with the text in pieces of `size` letters.
+fn on_screen(text: str, size: u64) -> Vec<str> {
+    let screen = vt.Terminal.new(12, 20)
+    screen.feed(b"fake: ")
+    let wrap = Wrap.new(20, 6)
+    let piece = ""
+    let n: u64 = 0
+    for c in text.chars() {
+        piece.push_scalar(c)
+        n += 1
+        if n % size == 0 {
+            screen.feed(std.bytes.of_str(wrap.push(piece).replace("\n", "\r\n")))
+            piece.clear()
+        }
+    }
+    screen.feed(std.bytes.of_str(wrap.push(piece).replace("\n", "\r\n")))
+    let out: Vec<str> = []
+    let whole = true
+    for i in 0..12u64 {
+        let row = screen.row_text(i).trim_end().clone()
+        let first = whole
+        whole = !screen.row_wrapped(i)
+        // A space at the end belongs to a line that continues.
+        while !whole && std.text.str_width(row) < 20 { row.push(" ") }
+        if first { out.push(move row) } else {
+            let last = out.len() - 1
+            out[last] = "${out[last]}${row}"
+        }
+    }
+    while !out.is_empty() && out[out.len() - 1].is_empty() { out.truncate(out.len() - 1) }
+    out
+}
+
+// Traces: ASK-WRAP
+test "a word moves to the next line" {
+    let cases: Vec<(str, Vec<str>)> = [
+        ("It says that it can't be used here", ["fake: It says that", "it can't be used", "here"]),
+        ("exactly 13chr then", ["fake: exactly 13chr", "then"]),
+        ("a word\n\nnew line", ["fake: a word", "", "new line"]),
+        ("see https://example.com/a/long/path now", ["fake: see", "https://example.com/a/long/path now"]),
+        ("ok\n$$ git log --oneline -n 3", ["fake: ok", "$$ git log --oneline -n 3"]),
+        ("ok\n```\nlet number = compute(1);\n```\nand more words after it", ["fake: ok", "```", "let number = compute(1);", "```", "and more words", "after it"]),
+        ("\u{4f60}\u{597d}\u{4f60}\u{597d}\u{4f60}\u{597d}\u{4f60}\u{597d}", ["fake: \u{4f60}\u{597d}\u{4f60}\u{597d}\u{4f60}\u{597d}", "\u{4f60}\u{597d}"]),
+    ]
+    for c in cases {
+        for size in [1u64, 3, 100] {
+            let got = on_screen(c.0, size)
+            if got != c.1 { dbg(got.clone()) }
+            assert got == c.1
+        }
+    }
+}

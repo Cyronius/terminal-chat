@@ -1,0 +1,28 @@
+namespace net
+
+priv fn stream(url: str) needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.sys.Stdio } fails { http.ClientError } {
+    let req = http.ClientRequest.post(url).with_json_body("{}")
+    let config = http.StreamConfig { allow_http: true, allow_private_ips: true }
+    let start = std.sys.Clock.now()
+    let s: http.HttpStream = http.HttpStream.open(req, config)?
+    defer http.HttpStream.close(move s)
+    let parser = http.SseParser.new()
+    while true {
+        let .Some(e) = s.next_sse(mut parser)? else { break }
+        std.sys.Stdio.eprintln("${(std.sys.Clock.now() - start) / 1_000_000} ms: ${e.data}")
+    }
+}
+
+priv fn page(url: str) needs { http.Client, std.sys.Stdio } fails { http.ClientError } {
+    let r = http.Client.execute(http.ClientRequest.get(url))?
+    std.sys.Stdio.eprintln("status ${r.status}, ${r.body.len()} bytes")
+}
+
+/// Reads a streamed answer, then an HTTPS page. 2026-12-30
+pub fn main() {
+    provide { http.Client.Host, http.tls.Live } {
+        let a = std.os.args()
+        try { stream(a[0])? } catch { e => std.sys.Stdio.eprintln("stream failed: $e") }
+        try { page(a[1])? } catch { e => std.sys.Stdio.eprintln("page failed: $e") }
+    }
+}

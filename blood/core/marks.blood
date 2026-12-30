@@ -1,0 +1,87 @@
+// Finds the marks that the shell prints around each prompt and command. The same rules as src/marks.rs, 2026-12-30.
+namespace core
+
+@derive(Eq, Show)
+pub enum Mark { PromptEnd, OutputStart(str), CommandDone(i32) }
+
+@derive(Eq, Show)
+pub enum Piece { Text(Vec<u8>), Mark(Mark) }
+
+const START: str = "\x1b]133;"
+
+pub struct Splitter { priv rest: Vec<u8> = [] }
+
+pub fn Splitter.new() -> Splitter { Splitter {} }
+
+pub fn Splitter.push(mut s: Splitter, bytes: [u8]) -> Vec<Piece> {
+    let buf = std.mem.take(mut s.rest)
+    buf.push_bytes(bytes)
+    let pieces: Vec<Piece> = []
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < buf.len() {
+        i = std.bytes.find_byte(buf, i, buf.len(), 0x1b)
+        if i == buf.len() { break }
+        let same = std.bytes.common_prefix_len(buf[i..], START)
+        if same < START.len() {
+            // The rest of a mark can come with the next bytes.
+            if i + same == buf.len() { break }
+            i += 1
+            continue
+        }
+        let start = i + START.len()
+        let .Some((end, next)) = body_end(buf, start) else { break }
+        if from < i { pieces.push(.Text(buf[from..i].to_vec())) }
+        if parse(std.text.from_utf8_lossy(buf[start..end])) is .Some(m) { pieces.push(.Mark(m.clone())) }
+        i = next
+        from = i
+    }
+    if from < i { pieces.push(.Text(buf[from..i].to_vec())) }
+    s.rest = buf[i..].to_vec()
+    pieces
+}
+
+// The end of the text of a mark, and the place after the mark.
+fn body_end(b: [u8], from: u64) -> Option<(u64, u64)> {
+    for i in from..b.len() {
+        if b[i] == 0x07 { return .Some((i, i + 1)) }
+        if b[i] == 0x1b && i + 1 < b.len() && b[i + 1] == '\\' { return .Some((i, i + 2)) }
+    }
+    .None
+}
+
+fn parse(body: str) -> Option<Mark> {
+    let at = body.find(";") catch { _ => body.len() }
+    let arg = if at < body.len() { body[(at + 1)..body.len()].clone() } else { "" }
+    match body[0..at].clone() {
+        "B" => .Some(.PromptEnd),
+        "C" => .Some(.OutputStart(decode(arg))),
+        "D" => .Some(.CommandDone(number(arg))),
+        _ => .None,
+    }
+}
+
+fn number(s: str) -> i32 {
+    let n = std.text.parse_i64(s) catch { _ => return -1 }
+    if n < std.i32.MIN.to_i64() || n > std.i32.MAX.to_i64() { -1 } else { n.to_i32() }
+}
+
+fn decode(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == '%' && i + 2 < s.len() {
+            match (std.enc.hex_nibble(s.byte(i + 1)), std.enc.hex_nibble(s.byte(i + 2))) {
+                (.Some(high), .Some(low)) => {
+                    out.push_byte(high * 16 + low)
+                    i += 3
+                    continue
+                }
+                _ => {}
+            }
+        }
+        out.push_byte(s.byte(i))
+        i += 1
+    }
+    std.text.from_utf8_lossy(out)
+}

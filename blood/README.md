@@ -1,15 +1,27 @@
 # `a` in Blood
 
-The start of a port from Rust to [Blood](https://blood-lang.org/) 0.0.25. The released program is still the Rust one in `../src`.
+The port of `a` from Rust to [Blood](https://blood-lang.org/) 0.0.25. It does everything that the Rust program does, on Windows and Linux. The released program is still the Rust one in `../src`.
 
 | Folder | What it is |
 |---|---|
+| `app` | The program: recorder, questions, wizard, suggested commands and the agent |
 | `core` | The rules of `a`: what it remembers, when it forgets, and which command it offers |
+| `syntax` | The parsers for Bash and PowerShell commands |
 | `faux` | A small Unix in memory, the three stories, and the recorded answers |
 | `demo` | The terminal in the browser, with parts of SerumUI |
 | `context` | Prints what `a` knows after some commands. The recorder uses it. |
 | `site` | The web page. `build.sh` writes it to `site/dist`. |
 | `tools` | Records the answers, writes them as Blood code, and checks them |
+
+Build and test the program. `get.sh` copies the C code of the parsers from the folder of cargo, so run `cargo fetch` first:
+
+```bash
+bash syntax/get.sh
+blood build app.main --release -o ../target/blood/a     # a.exe on Windows
+blood test app core syntax
+```
+
+Build and test the browser demo:
 
 ```bash
 export BLOOD_BIN=... BLOOD_SRC=... SERUM_SRC=...   # blood, its source, and the source of SerumUI
