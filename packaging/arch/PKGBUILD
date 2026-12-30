@@ -1,6 +1,6 @@
 # Maintainer: Cyronius <https://github.com/Cyronius>
 pkgname=a-terminal
-pkgver=0.1.2
+pkgver=0.1.4
 pkgrel=1
 pkgdesc="An AI assistant inside your normal terminal"
 arch=(x86_64)

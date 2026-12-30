@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "a"
-version = "0.1.2"
+version = "0.1.4"
 dependencies = [
  "anyhow",
  "base64",
@@ -21,6 +21,7 @@ dependencies = [
  "tree-sitter",
  "tree-sitter-bash",
  "tree-sitter-powershell",
+ "unicode-width",
  "ureq",
  "vt100",
  "which",

@@ -368,7 +368,7 @@ impl Recorder {
     fn close_panel(&mut self) {
         let old = std::mem::replace(&mut self.mode, Mode::Pass);
         let screen = self.screen.screen();
-        let hide = if screen.hide_cursor() { "\x1b[?25l" } else { "" };
+        let hide = if screen.hide_cursor() { "\x1b[?25l" } else { "\x1b[?25h" };
         // The recorder already has the newest screen of the program, so the held output is not necessary.
         let again = (self.over_program && screen.alternate_screen()).then(|| screen.state_formatted());
         if let Some((cmd, mut p)) = self.asked.take() {

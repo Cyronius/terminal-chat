@@ -5,8 +5,9 @@ use std::io::{stdout, IsTerminal, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Once};
 use std::time::Duration;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-pub const BRAND: &str = "\x1b[1;30;46m A \x1b[0m";
+pub const BRAND: &str = "\x1b[1;36ma\x1b[0m";
 const DIM: &str = "\x1b[2m";
 const BOLD: &str = "\x1b[1m";
 const ACCENT: &str = "\x1b[36m";
@@ -141,8 +142,6 @@ impl Raw {
 
 impl Drop for Raw {
     fn drop(&mut self) {
-        print!("\x1b[?25h");
-        let _ = stdout().flush();
         let _ = terminal::disable_raw_mode();
     }
 }
@@ -198,12 +197,13 @@ pub fn check(title: &str, rows: &[Row], marks: Vec<bool>) -> Result<Option<Vec<u
 
 fn show(mut list: List) -> Result<Option<Vec<usize>>> {
     let _raw = Raw::enter()?;
+    hide_cursor();
     let mut out = stdout();
     let mut drawn = 0;
     loop {
         let (w, h) = terminal::size()?;
         let lines = list.frame(w as usize, h as usize);
-        write!(out, "\x1b[?25l{}{}", erase(drawn), lines.join("\r\n"))?;
+        write!(out, "{}{}", erase(drawn), lines.join("\r\n"))?;
         out.flush()?;
         drawn = lines.len();
         let answer = match read()? {
@@ -245,13 +245,14 @@ pub fn complete(text: &str, names: &[String]) -> (String, Vec<String>) {
 // Tab completes one of `names` at the start of the line.
 pub fn line_with(prompt: &str, hidden: bool, names: &[String]) -> Result<Option<String>> {
     let _raw = Raw::enter()?;
+    show_cursor();
     let mut out = stdout();
     let mut text = String::new();
     let mut fits = Vec::new();
     loop {
         let shown = if hidden { "*".repeat(text.chars().count()) } else { text.clone() };
         let gap = if prompt.is_empty() { "" } else { " " };
-        let room = (terminal::size()?.0 as usize).saturating_sub(visible(prompt) + 7).max(1);
+        let room = (terminal::size()?.0 as usize).saturating_sub(visible(prompt) + 5).max(1);
         let skip = shown.chars().count().saturating_sub(room);
         let tail: String = shown.chars().skip(skip).collect();
         let room = room.saturating_sub(tail.chars().count() + 3);
@@ -292,8 +293,57 @@ pub fn say(text: &str) {
     println!("{BRAND} {text}");
 }
 
-// The brand A changes color while `a` waits. All frames have the same width.
-const COLORS: [u8; 16] = [51, 45, 39, 33, 63, 99, 135, 171, 207, 171, 135, 99, 63, 33, 39, 45];
+// The brand `a` tries on its accents while `a` waits. The usual terminal fonts have all of these.
+const LETTERS: &str = "aàầâấáảẩẫãẵẳắăằǎäåāaąạậặaα";
+const TICK: Duration = Duration::from_millis(100);
+const TICKS_PER_LETTER: usize = 2;
+
+static HIDDEN: AtomicBool = AtomicBool::new(false);
+
+fn cursor(code: &str) {
+    if stdout().is_terminal() {
+        print!("{code}");
+        let _ = stdout().flush();
+    } else {
+        eprint!("{code}");
+    }
+}
+
+// The cursor stays hidden until somebody can type again, also while the answer arrives.
+fn hide_cursor() {
+    if !HIDDEN.swap(true, Ordering::Relaxed) {
+        crate::console::on_interrupt();
+        cursor("\x1b[?25l");
+    }
+}
+
+pub fn show_cursor() {
+    if HIDDEN.swap(false, Ordering::Relaxed) {
+        cursor("\x1b[?25h");
+    }
+}
+
+// Ctrl+C ends the program without the normal exit.
+#[cfg(windows)]
+pub fn interrupted() {
+    if HIDDEN.load(Ordering::Relaxed) {
+        cursor("\x1b[?25h");
+    }
+}
+
+// A signal handler must not print in the normal way, because a lock can be busy.
+#[cfg(unix)]
+pub fn interrupted(signal: i32) {
+    let send = |code: &[u8]| unsafe {
+        if HIDDEN.load(Ordering::Relaxed) {
+            libc::write(if libc::isatty(1) == 1 { 1 } else { 2 }, code.as_ptr().cast(), code.len());
+        }
+    };
+    send(b"\x1b[?25h");
+    let _ = signal_hook::low_level::emulate_default_handler(signal);
+    // Only Ctrl+Z comes back here, after `fg`.
+    send(b"\x1b[?25l");
+}
 
 static STATUS: Mutex<Option<String>> = Mutex::new(None);
 
@@ -303,16 +353,22 @@ pub fn status(text: &str) {
     if !std::io::stderr().is_terminal() && std::env::var_os("A_ANIMATE").is_none() {
         return;
     }
+    hide_cursor();
     *STATUS.lock().unwrap() = Some(text.to_string());
     START.call_once(|| {
         std::thread::spawn(|| {
-            for n in (0..COLORS.len()).cycle() {
+            let mut shown = None;
+            for letter in LETTERS.chars().flat_map(|c| [c; TICKS_PER_LETTER]).cycle() {
                 // Holding the lock prevents a late frame after end_status().
-                if let Some(text) = &*STATUS.lock().unwrap() {
-                    eprint!("\r\x1b[K\x1b[1;30;48;5;{}m A {OFF} {DIM}{text}{OFF}", COLORS[n]);
+                let status = STATUS.lock().unwrap();
+                let next = status.clone().map(|text| (letter, text));
+                if let Some((letter, text)) = next.as_ref().filter(|_| next != shown) {
+                    eprint!("\r{} {DIM}{text}{OFF}\x1b[K", BRAND.replace('a', &letter.to_string()));
                     let _ = std::io::stderr().flush();
                 }
-                std::thread::sleep(Duration::from_millis(90));
+                drop(status);
+                shown = next;
+                std::thread::sleep(TICK);
             }
         });
     });
@@ -322,6 +378,79 @@ pub fn end_status() {
     if STATUS.lock().unwrap().take().is_some() {
         eprint!("\r\x1b[K");
         let _ = std::io::stderr().flush();
+    }
+}
+
+// Moves a word that does not fit to the next line. Text arrives in pieces, so a part of the word can already show.
+pub struct Wrap {
+    width: usize,
+    col: usize,
+    line: String,
+    word: String,
+    fence: bool,
+}
+
+impl Wrap {
+    // The cursor is at `col`. Text for a file or another program stays as it is.
+    pub fn new(col: usize) -> Wrap {
+        let shows = stdout().is_terminal() || std::env::var_os("A_ANIMATE").is_some();
+        let cols = terminal::size().ok().filter(|_| shows).map_or(0, |s| s.0 as usize);
+        Wrap::with(cols, col)
+    }
+
+    fn with(cols: usize, col: usize) -> Wrap {
+        // The last column stays empty, because terminals disagree about the cursor there.
+        Wrap { width: cols.saturating_sub(1), col, line: String::new(), word: String::new(), fence: false }
+    }
+
+    // A line break in a command, code or a table would change it.
+    fn fixed(&self) -> bool {
+        self.fence || ["$ ", "    ", "\t", "|", "```"].iter().any(|s| self.line.starts_with(s))
+    }
+
+    pub fn push(&mut self, text: &str) -> String {
+        if self.width < 10 {
+            return text.into();
+        }
+        let mut out = String::new();
+        for c in text.chars() {
+            if c == '\n' {
+                self.fence ^= self.line.trim_start().starts_with("```");
+                self.line.clear();
+                self.word.clear();
+                self.col = 0;
+                out.push(c);
+                continue;
+            }
+            let n = if c == '\t' { 8 - self.col % 8 } else { c.width().unwrap_or(0) };
+            self.line.push(c);
+            let word = self.word.width();
+            if self.col + n > self.width && !self.fixed() {
+                if c.is_whitespace() {
+                    self.word.clear();
+                    self.col = self.width;
+                    continue;
+                }
+                // The terminal itself breaks a word that is longer than a line.
+                if word + n <= self.width {
+                    if word > 0 {
+                        out += &format!("\x1b[{word}D\x1b[K");
+                    }
+                    out.push('\n');
+                    out += &self.word;
+                    self.col = word;
+                }
+            }
+            self.col = if self.col + n > self.width + 1 { n } else { self.col + n };
+            // Chinese and Japanese text has no spaces and can break after each letter.
+            if c.is_whitespace() || n == 2 {
+                self.word.clear();
+            } else {
+                self.word.push(c);
+            }
+            out.push(c);
+        }
+        out
     }
 }
 
@@ -378,6 +507,35 @@ mod tests {
         assert_eq!(press(&mut l, &[KeyCode::Down, KeyCode::Enter]), Some(Some(vec![1])));
         let r = press(&mut l, &[KeyCode::Char(' '), KeyCode::Down, KeyCode::Char(' '), KeyCode::Enter]);
         assert_eq!(r, Some(Some(vec![1, 2])));
+    }
+
+    // The lines on a screen of 20 columns. A line that only the terminal broke is still one line, with the text in pieces of `size` letters.
+    fn wrapped(text: &str, size: usize) -> Vec<String> {
+        let mut screen = vt100::Parser::new(12, 20, 0);
+        screen.process(b"fake: ");
+        let mut wrap = Wrap::with(20, 6);
+        for piece in text.chars().collect::<Vec<_>>().chunks(size) {
+            screen.process(wrap.push(&piece.iter().collect::<String>()).replace('\n', "\r\n").as_bytes());
+        }
+        screen.screen().contents().lines().map(|l| l.trim_end().to_string()).collect()
+    }
+
+    // Traces: ASK-WRAP
+    #[test]
+    fn a_word_moves_to_the_next_line() {
+        for (text, rows) in [
+            ("It says that it can't be used here", &["fake: It says that", "it can't be used", "here"][..]),
+            ("exactly 13chr then", &["fake: exactly 13chr", "then"]),
+            ("a word\n\nnew line", &["fake: a word", "", "new line"]),
+            ("see https://example.com/a/long/path now", &["fake: see", "https://example.com/a/long/path now"]),
+            ("ok\n$ git log --oneline -n 3", &["fake: ok", "$ git log --oneline -n 3"]),
+            ("ok\n```\nlet number = compute(1);\n```\nand more words after it", &["fake: ok", "```", "let number = compute(1);", "```", "and more words", "after it"]),
+            ("\u{4f60}\u{597d}\u{4f60}\u{597d}\u{4f60}\u{597d}\u{4f60}\u{597d}", &["fake: \u{4f60}\u{597d}\u{4f60}\u{597d}\u{4f60}\u{597d}", "\u{4f60}\u{597d}"]),
+        ] {
+            for size in [1, 3, 100] {
+                assert_eq!(wrapped(text, size), rows, "{text:?} in pieces of {size}");
+            }
+        }
     }
 
     // Traces: ASK-SKILLS
