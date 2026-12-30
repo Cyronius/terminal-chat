@@ -31,6 +31,6 @@ node site/serve.mjs site/dist 18431 &
 python site/check.py chrome                        # needs Playwright; also msedge and firefox
 ```
 
-Run `site/build.sh` first: it copies the four files from SerumUI. They are not in this repo, because SerumUI has no license file yet.
+The demo has its own workspace, which `site/build.sh` makes in `vendor/work`. It copies four files from SerumUI. They are not in this repo, because SerumUI has no license file yet.
 
 To record the answers again, start a real `a` and a model on Linux with `tools/record.py`. Then change `tools/recorded.json`, run `tools/answers.py`, and run `tools/check_answers.py`. The last one makes sure that each answer belongs to exactly its session.

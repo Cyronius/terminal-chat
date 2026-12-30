@@ -148,4 +148,8 @@ Verified with a temporary test on Linux. Blood does not have them. A project wit
 2. `cat */key` and `cat l*/key` run without a question, although the star matches a link to a folder outside the project.
 3. `write_file` through a link whose target does not exist yet counts as an edit in the project. With the rule "edits in the project", it creates a file outside without a question.
 
-Proposed correction: take the rules of `permit.blood` (`stays_inside`, `no_link_fits`, `real_path`) into `permit.rs` and `tools.rs`, with these cases as tests, and publish 0.1.5.
+Corrected in `src/` on 2026-12-30, for version 0.1.5. On Windows, junctions had the same problem. Checks: the new tests failed before the correction. 29,620 decisions about commands stay the same. Of 9,541 random commands with links on Linux, the free ones (3,367 in Rust, 2,758 in Blood) never showed a file from outside.
+
+## Where the port is
+
+It is on `main` since 2026-12-30, as one merge commit. `git revert -m 1 <merge>` takes it back. The Rust program stays the release until step 6. The browser demo has its own workspace, because the program must build without SerumUI.

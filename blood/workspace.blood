@@ -1,4 +1,4 @@
-Workspace { members: ["core", "faux", "demo", "context", "app", "syntax", "vendor/serumui"], toolchain: "0.0.25",
+Workspace { members: ["core", "faux", "context", "app", "syntax"], toolchain: "0.0.25",
     grants: [
         Grant { via: ["http", "schedule"], caps: [.Clock] }
         Grant { via: ["http", "tls"], caps: [.Fs] }
