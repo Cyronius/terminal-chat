@@ -1,0 +1,82 @@
+// The one command in an answer. Part of src/suggest.rs: a line after "$ ", a block, or a line in backticks, 2026-12-28.
+// An answer that is only a command needs the parser, so `app` looks for that.
+namespace core
+
+pub fn suggested(answer: str) -> Option<str> { only_one(marked_commands(answer)) }
+
+pub fn marked_commands(answer: str) -> Vec<str> {
+    let found: Vec<str> = []
+    for l in answer.lines() {
+        if marked(l) is .Some(c) { found.push(move c) }
+    }
+    if !found.is_empty() { return found }
+    found = fenced(answer)
+    for l in answer.lines() {
+        let l = l.trim()
+        let inner = l.trim_matches("`")
+        if l == "`${inner}`" && !inner.contains("`") { found.push(move inner) }
+    }
+    found
+}
+
+// With two different commands, nobody knows which one the user wants.
+pub fn only_one(all: Vec<str>) -> Option<str> {
+    let found = all.clone()
+    found.retain { c => !c.is_empty() && !has_gap(c) }
+    found.sort()
+    found.dedup()
+    if found.len() != 1 || found[0].char_count() >= 300 || has_control(found[0]) { return .None }
+    .Some(found[0].clone())
+}
+
+pub fn has_upper_start(s: str) -> bool {
+    if s.is_empty() { return false }
+    let first = std.text.decode_char(s, 0)
+    s[0..first.len].lower() != s[0..first.len]
+}
+
+fn marked(line: str) -> Option<str> {
+    let l = line.trim().trim_matches("`").trim()
+    for p in ["$$ ", "PS> ", "> "] {
+        if l.starts_with(p) { return .Some(l[p.len()..l.len()].trim()) }
+    }
+    .None
+}
+
+// Blocks between ``` lines that have only one line. Nothing when a block has more.
+fn fenced(answer: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let parts = answer.split("```")
+    for i in 0..parts.len() {
+        if i % 2 == 0 { continue }
+        let body: Vec<str> = []
+        let lines = parts[i].lines()
+        for j in 1..std.num.max(lines.len(), 1) {
+            if !lines[j].trim().is_empty() { body.push(lines[j].clone()) }
+        }
+        if body.len() != 1 { return [] }
+        out.push(body[0].clone())
+    }
+    out
+}
+
+// "<file name>" is a place for the user's own text, so the command cannot run as it is.
+fn has_gap(command: str) -> bool {
+    let parts = command.split("<")
+    for i in 1..parts.len() {
+        let end = parts[i].find(">") catch { _ => 0u64 }
+        if end == 0 || parts[i].starts_with(" ") { continue }
+        let plain = true
+        for b in parts[i][0..end].chars() {
+            let letter = b >= 97 && b <= 122 || b >= 65 && b <= 90 || b >= 48 && b <= 57 || b > 127
+            if !letter && b != 32 && b != 95 && b != 45 && b != 46 { plain = false }
+        }
+        if plain { return true }
+    }
+    false
+}
+
+fn has_control(s: str) -> bool {
+    for c in s.chars() { if c < 32 || c == 127 { return true } }
+    false
+}

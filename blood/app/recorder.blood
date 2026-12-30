@@ -1,0 +1,741 @@
+// Copies keys to the shell and its output to the window, and knows each command with its output.
+// The same rules as src/recorder.rs, 2026-12-30.
+namespace app
+
+const FOLDER: str = "a-session-"
+const NESTED: str = "nested"
+const MAX_DEPTH: u64 = 4
+const OPTIONS: [str; 8] = ["--agent", "--setup", "--startup", "--permissions", "--add-skill", "--add-mcp", "--version", "--help"]
+
+pub enum Event {
+    In(Vec<u8>),
+    Out(Vec<u8>),
+    // True for text of the answer, false for status messages.
+    Panel { bytes: Vec<u8>, answer: bool },
+    Exit,
+    // The window is gone.
+    Closed,
+}
+
+@derive(Copy, Eq)
+enum Mode { Pass, Line, Panel }
+
+// The suggested command, dim, after the prompt. The shell does not know about it.
+@derive(Copy)
+struct Ghost { row: u64, width: u64, run: Option<Span>, edit: Span }
+
+@derive(Copy, Eq, Show)
+struct Span { from: u64, to: u64 }
+
+fn Span.has(s: Span, x: u64) -> bool { x >= s.from && x < s.to }
+
+pub struct Recorder {
+    // What the main loop sends to the shell and to the window after each event.
+    priv to_shell: Vec<u8> = [],
+    priv to_window: Vec<u8> = [],
+    priv shell: Kind,
+    priv dir: str,
+    priv exe: str,
+    priv screen: vt.Terminal,
+    // The running command and a screen with only its output.
+    priv running: Option<str> = .None,
+    priv seen: vt.Terminal,
+    priv timeline: core.Timeline,
+    priv first_question: Option<str>,
+    // Text typed since the prompt appeared. None means there is no known prompt.
+    priv typed: Option<str> = .None,
+    priv mode: Mode = .Pass,
+    // The text of the line or the panel, and the names that Tab found.
+    priv text: str = "",
+    priv names: Vec<str> = [],
+    // Output that came while the panel covered the screen.
+    priv held: Vec<u8> = [],
+    priv offer: Option<str> = .None,
+    // When to draw it: the prompt must be complete first.
+    priv draw_at: Option<u64> = .None,
+    priv ghost: Option<Ghost> = .None,
+    // The question in the panel and its answer, which go into the conversation later.
+    priv asked: Option<str> = .None,
+    priv answer: vt.Terminal,
+    priv child: Option<u32> = .None,
+    // The panel covers a full-screen program, so its screen must be drawn again.
+    priv over_program: bool = false,
+}
+
+fn screen(size: Size, lines: u64) -> vt.Terminal {
+    vt.Terminal.with_config(vt.Config { scrollback: if lines == 0 { .Disabled } else { .Lines(lines) }, ..vt.Config.new(size.rows.to_u64(), size.cols.to_u64()) })
+}
+
+// The model of the screen also makes events for a real terminal, which nobody needs here.
+fn feed(mut t: vt.Terminal, bytes: [u8]) {
+    t.feed(bytes)
+    let events: Vec<vt.Event> = []
+    t.drain_events(mut events)
+}
+
+fn Recorder.new(shell: Kind, dir: str, exe: str, size: Size, move question: Option<str>) -> Recorder {
+    Recorder {
+        shell, dir: dir.clone(), exe: exe.clone(), first_question: move question,
+        screen: screen(size, 0), seen: screen(size, 5000), answer: screen(size, 2000), timeline: core.Timeline.new(),
+    }
+}
+
+fn Recorder.show(mut r: Recorder, s: str) { r.to_window.push_str(s) }
+
+fn Recorder.at_prompt(r: Recorder) -> bool { if r.typed is .Some(t) { t.is_empty() } else { false } }
+
+fn Recorder.output(mut r: Recorder, pieces: Vec<core.Piece>) needs { std.sys.Fs } {
+    let visible: Vec<u8> = []
+    let prompt = false
+    for p in pieces {
+        match p {
+            .Text(t) => {
+                feed(mut r.screen, t)
+                if r.running.is_some() { feed(mut r.seen, t) }
+                visible.push_bytes(t)
+            }
+            .Mark(m) => {
+                prompt = m is .PromptEnd
+                r.mark(m)
+            }
+        }
+    }
+    if !visible.is_empty() { r.hide_ghost() }
+    if r.offer.is_some() && r.at_prompt() { r.draw_at = .Some(std.perf.now_ns() + 80_000_000) }
+    match r.mode {
+        .Pass => r.to_window.push_bytes(visible),
+        .Panel => r.held.push_bytes(visible),
+        .Line => {
+            r.show("\x1b8\x1b[K")
+            r.to_window.push_bytes(visible)
+            r.show("\x1b7")
+            r.draw_line()
+        }
+    }
+    if prompt {
+        if std.mem.replace(mut r.first_question, .None) is .Some(q) { r.submit(q.clone()) }
+    }
+}
+
+fn Recorder.mark(mut r: Recorder, m: core.Mark) needs { std.sys.Fs } {
+    match m {
+        .PromptEnd => {
+            drop_file(join(r.dir, "question"))
+            r.typed = .Some("")
+            // A program that was stopped or killed can leave the cursor hidden.
+            if r.mode is .Pass && !r.screen.cursor().visible { r.show("\x1b[?25h") }
+        }
+        .OutputStart(cmd) => {
+            r.typed = .None
+            r.offer = .None
+            drop_file(join(r.dir, "suggest"))
+            drop_file(join(r.dir, NESTED))
+            r.start_capture(cmd)
+        }
+        .CommandDone(code) => {
+            let .Some(cmd) = std.mem.replace(mut r.running, .None) else { return }
+            // An agent leaves a short summary, which replaces everything it printed.
+            let file = join(r.dir, "summary")
+            let output = get(file) ?? full_text(r.seen)
+            drop_file(file)
+            r.remember(core.Entry { cmd, exit: .Some(code), output })
+            r.offer = get(join(r.dir, "suggest"))
+            put(join(r.dir, "context"), r.timeline.render(.None))
+        }
+    }
+}
+
+fn Recorder.remember(mut r: Recorder, move e: core.Entry) needs { std.sys.Fs } {
+    let folder = join(r.dir, "outputs")
+    match r.timeline.add(move e) {
+        .Nothing => {}
+        .Forget => drop_folder(folder),
+        .Save { number, output, old } => {
+            if !output.is_empty() {
+                let _ = try std.sys.Fs.make_dir_all(folder)
+                put(join(folder, "${number}"), output)
+            }
+            if old is .Some(n) { drop_file(join(folder, "${n}")) }
+        }
+    }
+}
+
+fn Recorder.start_capture(mut r: Recorder, cmd: str) {
+    let c = r.screen.cursor()
+    r.seen = screen(Size { rows: r.screen.rows().to_u16(), cols: r.screen.cols().to_u16() }, 5000)
+    feed(mut r.seen, std.bytes.of_str("\x1b[${c.row + 1};${c.col + 1}H"))
+    r.running = .Some(cmd.clone())
+}
+
+fn Recorder.draw_ghost(mut r: Recorder) {
+    r.draw_at = .None
+    if !(r.mode is .Pass) || !r.at_prompt() { return }
+    let .Some(command) = r.offer.clone() else { return }
+    let c = r.screen.cursor()
+    // Some prompts also have a text on the right side.
+    let free: u64 = 0
+    while c.col + free < r.screen.cols() && r.screen.grapheme_at(c.row, c.col + free).trim().is_empty() { free += 1 }
+    let room = if c.col + free == r.screen.cols() { free } else if free == 0 { 0 } else { free - 1 }
+    let .Some(d) = ghost(command, room) else { return }
+    let edit = shift(d.edit, c.col)
+    let run: Option<Span> = match d.run { .Some(s) => .Some(shift(s, c.col)), .None => .None }
+    r.ghost = .Some(Ghost { row: c.row, width: d.edit.to + 1, run, edit })
+    // Reports clicks only while the suggestion is visible.
+    r.show("\x1b7${d.text}\x1b8\x1b[?1000h\x1b[?1006h")
+}
+
+fn shift(s: Span, by: u64) -> Span { Span { from: s.from + by, to: s.to + by } }
+
+fn Recorder.hide_ghost(mut r: Recorder) {
+    if std.mem.replace(mut r.ghost, .None) is .Some(g) { r.show("\x1b[?1000l\x1b[?1006l\x1b[${g.width}X") }
+}
+
+// True when the key belongs to the suggestion.
+fn Recorder.ghost_key(mut r: Recorder, key: core.Key) -> bool {
+    let .Some(g) = r.ghost else {
+        // A late mouse event must not become text in the shell.
+        return key is .Mouse(_) && r.screen.modes().mouse_tracking is .None
+    }
+    let end = ""
+    match key {
+        .Ignore | .Reply => return false,
+        .Tab => {}
+        .Mouse(at) => {
+            let .Some(p) = at else { return true }
+            let run = if g.run is .Some(s) { s.has(p.col) } else { false }
+            if p.row != g.row || !g.edit.has(p.col) && !run { return true }
+            if run { end = "\r" }
+        }
+        _ => {
+            r.hide_ghost()
+            r.offer = .None
+            return false
+        }
+    }
+    r.hide_ghost()
+    let command = std.mem.replace(mut r.offer, .None) ?? ""
+    r.to_shell.push_str("${command}${end}")
+    r.typed = if end.is_empty() { .Some(command) } else { .None }
+    true
+}
+
+fn Recorder.draw_line(mut r: Recorder) {
+    let used = r.screen.cursor().col + 4
+    let cols = r.screen.cols()
+    let room = if cols > used + 1 { cols - used } else { 1 }
+    let tail = last_chars(r.text, room)
+    let width = tail.char_count() + 3
+    let names = first_chars(std.text.join(r.names, "  "), if room > width { room - width } else { 0 })
+    let after = if names.is_empty() { "" } else { "\x1b[2m   ${names}\x1b[0m\x1b[${names.char_count() + 3}D" }
+    r.show("\x1b8\x1b[K\x1b[36ma>\x1b[0m ${tail}${after}")
+}
+
+fn first_chars(s: str, n: u64) -> str {
+    let out = ""
+    let left = n
+    for c in s.chars() {
+        if left == 0 { break }
+        out.push_scalar(c)
+        left -= 1
+    }
+    out
+}
+
+fn last_chars(s: str, n: u64) -> str {
+    let all = s.char_count()
+    let skip = if all > n { all - n } else { 0 }
+    let out = ""
+    for c in s.chars() {
+        if skip > 0 { skip -= 1 } else { out.push_scalar(c) }
+    }
+    out
+}
+
+fn pop_char(mut s: str) {
+    let n = s.char_count()
+    if n > 0 { s = first_chars(s, n - 1) }
+}
+
+fn Recorder.draw_panel(mut r: Recorder) {
+    let text = r.text.clone()
+    r.show("\x1b[?25h\x1b[0m\x1b[2J\x1b[H\x1b[36ma\x1b[0m  Enter: ask   Esc: go back\r\n\r\n> ${text}")
+}
+
+// True when the panel has a question for a second `a`.
+fn Recorder.input(mut r: Recorder, keys: Vec<core.Press>) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let ask = false
+    for p in keys {
+        if r.mode is .Pass && r.ghost_key(p.key) { continue }
+        match r.mode {
+            .Pass => r.pass_key(p),
+            .Line => r.line_key(p),
+            .Panel => if r.panel_key(p) { ask = true },
+        }
+    }
+    ask
+}
+
+fn Recorder.pass_key(mut r: Recorder, p: core.Press) needs { std.sys.Fs } {
+    let line = if r.typed is .Some(t) { t == "a" } else { false }
+    if p.key == core.Key.Char(' ') && line {
+        r.to_shell.push(0x7f)
+        r.open_line()
+    } else if p.key == core.Key.Alt('a') && r.at_prompt() {
+        r.open_line()
+    } else if p.key == core.Key.Alt('a') && !is_file(join(r.dir, NESTED)) {
+        r.mode = .Panel
+        r.text = ""
+        r.over_program = r.screen.is_alt_screen()
+        if !r.over_program { r.show("\x1b[?1049h") }
+        r.draw_panel()
+    } else {
+        r.track(p.key)
+        r.to_shell.push_bytes(p.raw)
+    }
+}
+
+fn Recorder.line_key(mut r: Recorder, p: core.Press) needs { std.sys.Fs, std.sys.Env } {
+    match p.key {
+        .Char(c) => {
+            r.text.push_scalar(c)
+            r.names.clear()
+            r.draw_line()
+        }
+        .Tab => {
+            let (text, names) = tab(r.text, profile_names())
+            r.text = text
+            r.names = names
+            r.draw_line()
+        }
+        .Enter => {
+            let q = std.mem.take(mut r.text)
+            r.close_line()
+            r.submit(q)
+        }
+        .Backspace => {
+            if r.text.is_empty() { return r.close_line() }
+            pop_char(mut r.text)
+            r.names.clear()
+            r.draw_line()
+        }
+        .Esc => r.close_line(),
+        .Ctrl(c) => if c == 'c' { r.close_line() },
+        .Reply => r.to_shell.push_bytes(p.raw),
+        _ => {}
+    }
+}
+
+fn Recorder.panel_key(mut r: Recorder, p: core.Press) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let writes = r.asked.is_none()
+    match p.key {
+        .Esc => r.close_panel(),
+        .Ctrl(c) => if c == 'c' { r.close_panel() },
+        .Char(c) => if writes {
+            r.text.push_scalar(c)
+            r.draw_panel()
+        },
+        .Backspace => if writes {
+            pop_char(mut r.text)
+            r.draw_panel()
+        },
+        .Enter => if writes {
+            r.show("\r\n\r\n")
+            let running: Option<core.Entry> = match r.running.clone() {
+                .Some(cmd) => .Some(core.Entry { cmd, exit: .None, output: full_text(r.seen) }),
+                .None => .None,
+            }
+            put(join(r.dir, "context"), r.timeline.render(running))
+            put(join(r.dir, "question"), r.text)
+            r.asked = .Some("a ${Kind.Bash.quote(r.text)}")
+            r.answer = screen(Size { rows: 50, cols: r.screen.cols().to_u16() }, 2000)
+            return true
+        },
+        .Reply => r.to_shell.push_bytes(p.raw),
+        _ => {}
+    }
+    false
+}
+
+fn Recorder.track(mut r: Recorder, key: core.Key) {
+    let .Some(t) = r.typed.clone() else { return }
+    match key {
+        .Char(c) => {
+            t.push_scalar(c)
+            r.typed = .Some(t)
+        }
+        .Backspace => {
+            pop_char(mut t)
+            r.typed = .Some(t)
+        }
+        .Ignore | .Reply => {}
+        // Enter, or an unknown edit: stop guessing until the next prompt.
+        _ => { r.typed = .None }
+    }
+}
+
+fn Recorder.open_line(mut r: Recorder) {
+    r.typed = .Some("")
+    r.mode = .Line
+    r.text = ""
+    r.names.clear()
+    r.show("\x1b7")
+    r.draw_line()
+}
+
+fn Recorder.close_line(mut r: Recorder) {
+    r.mode = .Pass
+    r.show("\x1b8\x1b[K")
+}
+
+fn Recorder.close_panel(mut r: Recorder) needs { std.sys.Fs, std.sys.Process } {
+    r.mode = .Pass
+    if std.mem.replace(mut r.asked, .None) is .Some(cmd) {
+        let output = full_text(r.answer)
+        if !output.is_empty() { r.remember(core.Entry { cmd: cmd.clone(), exit: .Some(0), output }) }
+        // The next prompt can be much later, and then the suggestion would be a surprise.
+        drop_file(join(r.dir, "suggest"))
+    }
+    let held = std.mem.take(mut r.held)
+    if r.over_program && r.screen.is_alt_screen() {
+        // The recorder already has the newest screen of the program, so the held output is not necessary.
+        let again = r.screen.format_vt(0)
+        r.show(again)
+    } else {
+        if !r.over_program { r.show(if r.screen.cursor().visible { "\x1b[?1049l\x1b[?25h" } else { "\x1b[?1049l\x1b[?25l" }) }
+        r.to_window.push_bytes(held)
+    }
+    if std.mem.replace(mut r.child, .None) is .Some(id) { let _ = try std.sys.Process.kill(id.to_u64(), 9) }
+}
+
+// The shell runs the question as a normal command, so its idea of the cursor stays correct.
+fn Recorder.submit(mut r: Recorder, question: str) needs { std.sys.Fs } {
+    r.typed = .None
+    if question == "--init" || question.starts_with("--init ") {
+        r.to_shell.push_str("a ${question}\r")
+        return
+    }
+    put(join(r.dir, "question"), question)
+    let line = if question.is_empty() { "a" } else { "a ${r.shell.quote(question)}" }
+    r.to_shell.push_str("${line}\r")
+}
+
+fn Recorder.panel(mut r: Recorder, bytes: [u8], answer: bool) {
+    if r.asked.is_none() { return }
+    if answer { feed(mut r.answer, bytes) }
+    r.to_window.push_bytes(bytes)
+}
+
+fn Recorder.resize(mut r: Recorder, size: Size) {
+    r.hide_ghost()
+    r.screen.resize(size.rows.to_u64(), size.cols.to_u64())
+}
+
+// The names that start with `text`, and the text that all of them share.
+fn complete(text: str, names: Vec<str>) -> (str, Vec<str>) {
+    let fits = names.filter { n => n.starts_with(text) }
+    if fits.is_empty() { return (text.clone(), fits) }
+    if fits.len() == 1 { return ("${fits[0]} ", []) }
+    let n = fits[0].len()
+    for f in fits { n = std.num.min(n, std.bytes.common_prefix_len(fits[0], f)) }
+    (fits[0][0..fits[0].floor_char_boundary(n)].clone(), fits)
+}
+
+// Completes `@name` or an option at the start, and `@name` after `--agent`.
+fn tab(text: str, names: Vec<str>) -> (str, Vec<str>) {
+    let start: u64 = if text.starts_with("--agent ") { 8 } else if text.starts_with("-a ") { 3 } else { 0 }
+    let word = text[start..text.len()].clone()
+    let known = word.starts_with("@") || start == 0 && word.starts_with("-")
+    if word.contains(" ") || !known { return (text.clone(), []) }
+    let all = ["@${n}" for n in names]
+    for o in OPTIONS { all.push(o.clone()) }
+    let (whole, fits) = complete(word, all)
+    ("${text[0..start]}${whole}", fits)
+}
+
+// The text to draw, and the places of [Run] and [Edit] in it.
+struct Drawn { text: str, run: Option<Span>, edit: Span }
+
+fn ghost(command: str, room: u64) -> Option<Drawn> {
+    // Two spaces, "[Run]", a space, "[Edit] Tab" and a space.
+    if room < 19 + 10 { return .None }
+    let space = room - 19
+    let ascii = ""
+    for c in command.chars() { if c < 128 { ascii.push_scalar(c) } }
+    // Without the complete command on the screen, a click must not run it.
+    let whole = ascii.len() == command.len() && command.len() <= space
+    let shown = if whole { command.clone() } else { "${ascii[0..std.num.min(ascii.len(), space - 3)]}..." }
+    let at = shown.len() + 2
+    let run: Option<Span> = if whole { .Some(Span { from: at, to: at + 5 }) } else { .None }
+    let button = if whole { "\x1b[36m[Run]\x1b[0m " } else { "" }
+    let from = if whole { at + 6 } else { at }
+    .Some(Drawn { text: "\x1b[2m${shown}\x1b[0m  ${button}\x1b[36m[Edit] Tab\x1b[0m ", run, edit: Span { from, to: from + 10 } })
+}
+
+fn full_text(t: vt.Terminal) -> str {
+    let lines: Vec<str> = []
+    for i in 0..t.scrollback_len() { lines.push(t.scrollback_row_text(i)) }
+    for i in 0..t.rows() { lines.push(t.row_text(i)) }
+    let start = lines.find_index { l => !l.trim().is_empty() } ?? lines.len()
+    std.text.join(lines.slice(start, lines.len()), "\n").trim_end()
+}
+
+// Only this user can read it, because it has everything that was on the screen.
+fn private_folder(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    // An old folder with this name can belong to somebody else, so it is never used again.
+    for n in 0..100u64 {
+        let dir = if n == 0 { name.clone() } else { "${name}-${n}" }
+        let made: Result<(), std.sys.IoError> = try std.sys.Fs.create_dir_mode(dir, 0x1c0)
+        match made {
+            .Ok(_) => return dir,
+            .Err(e) => if !(e.kind is .Exists) { fail e },
+        }
+    }
+    fail std.sys.io(.Exists, name)
+}
+
+// The process number in the name of a session folder.
+fn owner(folder: str) -> Option<u32> {
+    let name = std.path.file_name_in(std.path.host_flavor(), folder) catch { std.NotFound {} => return .None }
+    let rest = if name.starts_with(FOLDER) { name[FOLDER.len()..name.len()] } else if name.starts_with("a-agent-") { name[8..name.len()] } else { return .None }
+    let end = rest.find("-") catch { _ => rest.len() }
+    let id = std.text.parse_u64(rest[0..end]) catch { _ => return .None }
+    .Some(id.to_u32())
+}
+
+// A session that was killed cannot delete its own folder.
+fn remove_old(temp: str) needs { std.sys.Fs, std.sys.Process } {
+    let all = std.sys.Fs.list(temp) catch { std.sys.IoError { .. } => return }
+    for e in all {
+        if !(e.kind is .Dir) { continue }
+        if owner(e.name) is .Some(id) { if !is_running(id) { drop_folder(join(temp, e.name)) } }
+    }
+}
+
+fn crlf(bytes: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for b in bytes {
+        if b == '\n' { out.push('\r') }
+        out.push(b)
+    }
+    out
+}
+
+// Copies what the second `a` prints until it stops.
+fn read_answer(move x: (std.sys.IoChild, std.sync.Sink<Event>)) needs { std.sys.Process } {
+    let (c, out) = move x
+    let open = true
+    while open {
+        let text = std.bytes.Bytes.new()
+        let got: Result<u64, std.sys.IoError> = try c.read_stdout_within(mut text, 15_000_000)
+        match got {
+            .Ok(n) => { open = n > 0 }
+            .Err(e) => { open = e.kind is .TimedOut }
+        }
+        // The status line that is already there came before this text. In the other order, it would delete the text.
+        let left = true
+        while left {
+            let status = std.bytes.Bytes.new()
+            let more: Result<u64, std.sys.IoError> = try c.read_stderr_within(mut status, if open { 1 } else { 300_000_000 })
+            left = if more is .Ok(n) { n > 0 } else { false }
+            if left { let _ = out.send(.Panel { bytes: crlf(status.view_of()), answer: false }) }
+        }
+        if !text.view_of().is_empty() { let _ = out.send(.Panel { bytes: crlf(text.view_of()), answer: true }) }
+    }
+    let _ = try std.sys.IoChild.close(move c)
+    out.release()
+}
+
+fn begun_child(mut all: Vec<std.sys.Thread<()>>, move t: std.Result<std.sys.Thread<()>, std.sys.Thread.SpawnError<(std.sys.IoChild, std.sync.Sink<Event>)>>) needs { std.sys.Process } {
+    match move t {
+        .Ok(x) => all.push_linear(move x),
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, .. } = move e
+            let (child, sink) = move arg
+            std.sys.IoChild.abort(move child)
+            sink.release()
+        }
+    }
+}
+
+// Where this program runs: the folder of the session around it, and how many sessions are around it.
+pub struct Place { pub session: Option<str>, pub depth: u64 }
+
+fn open(program: Vec<str>, dir: str, p: Place, size: Size) -> (Kind, Hidden) needs { Win, Posix, pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    let (kind, l) = launch(program, shell_path(p.session), dir, std.sys.Process.self_path()?)?
+    l.set.push(("A_SESSION", dir.clone()))
+    l.set.push(("A_DEPTH", "${p.depth + 1}"))
+    save(join(dir, "program"), std.text.join(program, "\n"))?
+    let h = Hidden.start(l, size)?
+    put(join(dir, "shell"), "${h.pid}")
+    (kind, move h)
+}
+
+// Keeps a new thread, or gives back what it got when Windows or Linux has no more threads.
+fn begun<T: std.Portable>(mut all: Vec<std.sys.Thread<()>>, move t: std.Result<std.sys.Thread<()>, std.sys.Thread.SpawnError<(T, std.sync.Sink<Event>)>>) {
+    match move t {
+        .Ok(x) => all.push_linear(move x),
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, .. } = move e
+            let (_, sink) = move arg
+            let _ = sink.send(.Closed)
+            sink.release()
+        }
+    }
+}
+
+fn run(program: Vec<str>, move question: Option<str>, p: Place) -> bool needs { Win, Posix, pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Threads, std.sys.Signals } fails { std.sys.IoError } {
+    let temp = std.sys.temp_dir()
+    let dir = private_folder(join(temp, "${FOLDER}${std.sys.Process.pid()}"))?
+    errdefer drop_folder(dir)
+    let exe = std.sys.Process.self_path()?
+    let size = window_size()
+    let signals = std.sys.Signals.open([std.sys.Signal.Term, std.sys.Signal.Hup])?
+    let made: Result<(Kind, Hidden), std.sys.IoError> = try open(program, dir, p, size)
+    let started = match move made {
+        .Ok(x) => move x,
+        .Err(e) => {
+            let _ = try std.sys.Signals.close(move signals)
+            fail e
+        }
+    }
+    let (kind, hidden) = move started
+    let threads: Vec<std.sys.Thread<()>> = Vec.new_linear()
+    let events: std.sync.Channel<Event> = std.sync.Channel.unbounded()
+    // Without a sender the channel closes for good, and the first thread can end before the next one starts.
+    let open_end = events.sink()
+    begun(mut threads, std.sys.Thread.spawn((temp.clone(), events.sink())) { move x =>
+        remove_old(x.0)
+        let (_, sink) = move x
+        sink.release()
+    })
+    if kind is .PowerShell {
+        begun(mut threads, std.sys.Thread.spawn(((which(program_name(program, p)) ?? "powershell.exe", join(dir, "names")), events.sink())) { move x =>
+            list_powershell(x.0.0, x.0.1)
+            let (_, sink) = move x
+            sink.release()
+        })
+    }
+    if raw_on() is .Some(raw) {
+        begun(mut threads, std.sys.Thread.spawn((hidden.ends(), events.sink())) { move x => read_output(move x) })
+        begun(mut threads, std.sys.Thread.spawn((hidden.ends(), events.sink())) { move x => wait_exit(move x) })
+        begun(mut threads, std.sys.Thread.spawn((0u32, events.sink())) { move x => read_window(move x) })
+        let r = Recorder.new(kind, dir, exe, size, move question)
+        // Without prompt marks, the complete session is the output of one command.
+        if kind is .Other { r.start_capture(std.text.join(program, " ")) }
+        watch(mut r, mut hidden, mut threads, events, signals, size)
+        raw_off(raw)
+        // The inner Windows console asked for detailed keys and focus events, and the shell outside cannot read them.
+        if on_windows() { show(b"\x1b[?9001l\x1b[?1004l") }
+    }
+    open_end.release()
+    hidden.close()
+    drop_folder(dir)
+    let _ = try std.sys.Signals.close(move signals)
+    // The threads still wait for keys, so only the end of the program stops them.
+    std.sys.Process.exit(0)
+    std.sync.Channel.release(move events)
+    Vec.drain_with(move threads) { move t => std.sys.Thread.join(move t) }
+    true
+}
+
+fn program_name(program: Vec<str>, p: Place) -> str needs { Win, Posix, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if program.is_empty() { shell_path(p.session) } else { program[0].clone() }
+}
+
+fn read_output(move x: (Ends, std.sync.Sink<Event>)) needs { Win, std.os.Libc } {
+    let (ends, sink) = move x
+    while true {
+        let b = ends.read()
+        if b.is_empty() || sink.send(.Out(move b)).is_err() { break }
+    }
+    sink.release()
+}
+
+fn wait_exit(move x: (Ends, std.sync.Sink<Event>)) needs { Win, Posix } {
+    let (ends, sink) = move x
+    ends.wait()
+    let _ = sink.send(.Exit)
+    sink.release()
+}
+
+fn read_window(move x: (u32, std.sync.Sink<Event>)) needs { Win, std.os.Libc } {
+    let (high, sink) = move x
+    while true {
+        let b = read_keys(mut high)
+        if b.is_empty() || sink.send(.In(move b)).is_err() { break }
+    }
+    let _ = sink.send(.Closed)
+    sink.release()
+}
+
+// The main loop. It ends when the shell or the window is gone.
+fn watch(mut r: Recorder, mut h: Hidden, mut threads: Vec<std.sys.Thread<()>>, events: std.sync.Channel<Event>, signals: std.sys.SignalWatcher, size: Size) needs { Win, Posix, pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Threads, std.sys.Signals } {
+    let marks = core.Splitter.new()
+    let keys = core.Decoder.new()
+    let size = size
+    let exiting = false
+    let looked = std.perf.now_ns()
+    while true {
+        let now = std.perf.now_ns()
+        if now - looked >= 150_000_000 {
+            looked = now
+            let new = window_size()
+            if new != size {
+                size = new
+                r.resize(new)
+                h.resize(new)
+            }
+            let signal: Result<Option<std.sys.Signal>, std.sys.IoError> = try std.sys.Signals.try_recv(signals)
+            if signal is .Ok(s) { if s.is_some() { return } }
+        }
+        let esc = keys.lone_esc()
+        // After the shell exits, wait for its last output.
+        let wait: u64 = if esc { 30_000_000 } else if exiting { 100_000_000 } else { 150_000_000 }
+        if r.draw_at is .Some(at) { if !esc { wait = std.num.min(wait, if at > now { at - now } else { 0 }) } }
+        let ask = false
+        let got = events.recv_timeout(wait)
+        match move got {
+            .Ok(e) => match e {
+                .Out(b) => r.output(marks.push(b)),
+                .In(b) => { ask = r.input(keys.push(b)) }
+                .Panel { bytes, answer } => r.panel(bytes, answer),
+                .Exit => { exiting = true }
+                .Closed => return,
+            },
+            .Err(.Closed) => return,
+            .Err(.Timeout) => {
+                let due = if r.draw_at is .Some(at) { std.perf.now_ns() >= at } else { false }
+                if esc { ask = r.input(keys.take_esc()) } else if due { r.draw_ghost() } else if exiting { return }
+            }
+        }
+        if !r.to_shell.is_empty() {
+            h.write(r.to_shell)
+            r.to_shell.clear()
+        }
+        if !r.to_window.is_empty() {
+            show(r.to_window)
+            r.to_window.clear()
+        }
+        if ask { second(mut r, mut threads, events) }
+    }
+}
+
+// Only the answer uses the panel, so a second `a` can print it.
+fn second(mut r: Recorder, mut threads: Vec<std.sys.Thread<()>>, events: std.sync.Channel<Event>) needs { std.sys.Env, std.sys.Process, std.sys.Threads } {
+    let c = std.sys.command(r.exe)
+    let env = ["${v.0}=${v.1}" for v in std.sys.Env.vars() if v.0 != "A_SESSION" && v.0 != "A_ANIMATE"]
+    env.push("A_SESSION=${r.dir}")
+    env.push("A_ANIMATE=${r.screen.cols()}")
+    c.env = .Some(env)
+    let options = std.sys.SpawnOptions { stdin: .Null, own_group: false, ..std.sys.SpawnOptions.piped() }
+    let made: Result<std.sys.IoChild, std.sys.IoError> = try std.sys.spawn_io(c, options)
+    match move made {
+        .Ok(child) => {
+            r.child = .Some(child.pid())
+            begun_child(mut threads, std.sys.Thread.spawn((move child, events.sink())) { move x => read_answer(move x) })
+        }
+        .Err(e) => show_error(mut r, e),
+    }
+}
+
+fn show_error(mut r: Recorder, e: std.sys.IoError) { r.show("cannot start: ${e}") }

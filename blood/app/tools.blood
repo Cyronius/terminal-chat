@@ -1,0 +1,418 @@
+// What the agent can do, and what it may do without a question. The same rules as src/tools.rs, 2026-12-30.
+namespace app
+
+const MAX_RESULT: u64 = 8000
+const TIME_LIMIT: u64 = 120
+const SKIP: [str; 5] = [".git", "target", "node_modules", ".venv", "dist"]
+
+// What the user refused in this task. A small model can ask for the same thing again and again.
+struct Refused { calls: Vec<str> = [], repeats: u64 = 0 }
+
+// Counts a repeated call, which is refused without a question.
+fn Refused.again(mut r: Refused, call: str) -> bool {
+    let known = r.calls.contains(call)
+    if known { r.repeats += 1 }
+    known
+}
+
+fn Refused.enough(r: Refused) -> bool { r.repeats >= 2 || r.calls.len() >= 3 }
+
+struct Tools {
+    folder: str,
+    // The git folder, or the current folder when there is none.
+    project: str,
+    shell: Shell,
+    rules: Rules = Rules {},
+    skills: Vec<Skill> = [],
+    mcp: Vec<McpTool> = [],
+    // The folder with the complete outputs of the user's session, by number.
+    outputs: Option<str> = .None,
+    // Folders of loaded skills. The agent may read them without a question.
+    loaded: Vec<str> = [],
+    refused: Refused = Refused {},
+    // The content that the agent saw, so it cannot overwrite somebody else's change.
+    seen: Vec<(str, str)> = [],
+}
+
+@derive(Eq, Show)
+enum Permission {
+    Allow,
+    // The rule that an answer can save. None means that only "once" is possible.
+    Ask(Option<str>),
+    Deny(str),
+}
+
+fn trouble(text: str) -> Trouble { Trouble { text: text.clone() } }
+
+fn resolved(p: str) -> str needs { std.sys.Fs } { std.sys.Fs.resolve(p) catch { std.sys.IoError { .. } => p.clone() } }
+
+fn Tools.new(folder: str, shell: Shell, rules: Rules, home: str) -> Tools needs { std.sys.Fs } {
+    let folder = resolved(folder)
+    let project = project_of(folder, resolved(home))
+    let skills = find_skills(project, home)
+    Tools { folder, project, shell: shell.clone(), rules: rules.clone(), skills }
+}
+
+// One tool for the model. The arguments are: name, kind, description, and whether it is needed.
+fn tool_json(name: str, about: str, args: [(str, str, str, bool)]) -> str {
+    let all: Vec<str> = []
+    let needed: Vec<str> = []
+    for a in args {
+        all.push("${json(a.0)}:{\"type\":${json(a.1)},\"description\":${json(a.2)}}")
+        if a.3 { needed.push(json(a.0)) }
+    }
+    "{\"type\":\"function\",\"function\":{\"name\":${json(name)},\"description\":${json(about)},\"parameters\":{\"type\":\"object\",\"properties\":{${std.text.join(all, ",")}},\"required\":[${std.text.join(needed, ",")}]}}}"
+}
+
+fn Tools.definitions(t: Tools) -> str {
+    let all: Vec<str> = [
+        tool_json("read_file", "Read a text file. Lines are numbered.", [("path", "string", "File path", true), ("start", "integer", "First line, from 1", false)]),
+        tool_json("list_folder", "List the files in a folder.", [("path", "string", "Folder path", true)]),
+        tool_json("search", "Find text in the files of a folder. Upper and lower case are the same.", [("text", "string", "Text to find", true), ("path", "string", "Folder path", false)]),
+        tool_json("edit_file", "Replace exact text in a file. You must know the text from read_file or search.", [
+            ("path", "string", "File path", true), ("old", "string", "Exact text that occurs once", true), ("new", "string", "New text", true),
+            ("all", "boolean", "Replace every place, not only one", false),
+        ]),
+        tool_json("write_file", "Create a file, or replace all of it.", [("path", "string", "File path", true), ("content", "string", "Complete content", true)]),
+        tool_json("run", "Run one command in the user's shell. It starts in the current folder, so do not use cd first. It cannot ask for input.", [("command", "string", "The command", true)]),
+        tool_json("check_command", "Check that the programs and options in a command exist. It does not run the command.", [("command", "string", "The command", true)]),
+    ]
+    if t.skills.any({ s => !s.hidden }) { all.push(tool_json("load_skill", "Load the instructions of a skill. Do this first when a skill fits the task.", [("name", "string", "Name from the skill list", true)])) }
+    if t.outputs.is_some() {
+        all.push(tool_json("session_output", "Show an output that was removed from the session, such as output #3.", [("number", "integer", "The number after #", true), ("text", "string", "Optional: only lines with this text", false)]))
+    }
+    for m in t.mcp { all.push("{\"type\":\"function\",\"function\":{\"name\":${json(m.full)},\"description\":${json(m.about)},\"parameters\":${m.schema.encode()}}}") }
+    "[${std.text.join(all, ",")}]"
+}
+
+fn arg(args: std.json.Value, name: str) -> str fails { Trouble } {
+    let .Some(t) = item_text(args, name) else { fail trouble("the argument \"${name}\" is missing") }
+    t
+}
+
+fn Tools.path(t: Tools, args: std.json.Value) -> (str, bool) needs { std.sys.Fs } { real_path(t.folder, item_text(args, "path") ?? ".") }
+
+// Whether this path from `real_path` is in the folder, also when Windows knows it by a second name.
+fn is_below(folder: str, path: (str, bool)) -> bool needs { std.sys.Fs } { path.1 && is_inside(folder, path.0) && !has_second_name(folder, names_below(folder, path.0)) }
+
+// Git starts programs that files in .git name.
+fn is_git(name: str) -> bool { std.text.trim_bytes(before(name, ":"), { b => b == '.' || b == ' ' }).lower() == "git" && name.starts_with(".") }
+
+fn Tools.may_edit(t: Tools, path: (str, bool)) -> bool needs { std.sys.Fs } {
+    let names = names_below(t.project, path.0)
+    is_below(t.project, path) && !(names.any { n => is_git(n) || on_windows() && n.contains(":") })
+}
+
+// Models often write `cd <this folder> && x`, and a joined command could not get a saved rule.
+fn Tools.without_cd(t: Tools, command: str) -> str needs { std.sys.Fs, syntax.Parser } {
+    for joiner in ["&&", ";"] {
+        let at = command.find(joiner) catch { std.NotFound {} => continue }
+        let rest = command[(at + joiner.len())..command.len()].trim()
+        let to = parse_command(command[0..at], t.shell.shell).change_folder(t.shell.shell)
+        let .Some(folder) = to else { continue }
+        if !folder.starts_with("~") && !rest.is_empty() {
+            let (real, known) = real_path(t.folder, folder)
+            if known && real == t.folder { return rest }
+        }
+    }
+    command.clone()
+}
+
+fn Tools.permission(t: Tools, name: str, args: std.json.Value) -> Permission needs { std.sys.Fs, syntax.Parser } {
+    let path = t.path(args)
+    let rule: Option<str> = .None
+    if one(name, ["load_skill", "session_output", "check_command"]) { return .Allow }
+    if one(name, ["read_file", "list_folder", "search"]) {
+        if is_below(t.project, path) { return .Allow }
+        for f in t.loaded { if is_below(f, path) { return .Allow } }
+    } else if name == "edit_file" || name == "write_file" {
+        if t.may_edit(path) { rule = .Some(EDITS) }
+    } else if name == "run" {
+        let command = item_text(args, "command") ?? ""
+        let shell = t.shell.shell
+        let parsed = parse_command(command, shell)
+        for r in t.rules.deny { if parsed.denied(command, r, shell) { return .Deny("the config file denies \"${r}\"") } }
+        if !t.rules.ask_for_reads && parsed.only_reads(shell, t.folder, t.project) { return .Allow }
+        rule = parsed.rule(command)
+    } else {
+        for m in t.mcp { if m.full == name { rule = .Some(m.rule()) } }
+        if rule is .Some(r) { if t.rules.deny.contains(r) { return .Deny("the config file denies \"${r}\"") } }
+    }
+    if rule is .Some(r) { if t.rules.allows(t.project, r) { return .Allow } }
+    .Ask(rule)
+}
+
+// What the user sees before the decision.
+fn Tools.preview(t: Tools, name: str, args: std.json.Value) -> str needs { std.sys.Fs } fails { Trouble } {
+    let path = t.path(args).0
+    match name {
+        "edit_file" | "write_file" => {
+            let (old, new) = t.change(name, args)?
+            "${if old.is_empty() { "create" } else { "change" }} ${core.plain(path)}\n${diff(old, new)}"
+        }
+        "run" => "run  ${core.plain(arg(args, "command")?)}",
+        "check_command" => "check  ${core.plain(arg(args, "command")?)}",
+        "session_output" => "output  #${core.plain(item(args, "number").encode())}",
+        "load_skill" => "skill  ${core.plain(arg(args, "name")?)}",
+        _ => if t.mcp.any({ m => m.full == name }) { "tool  ${name}  ${core.plain(core.shorten(args.encode(), 2000))}" } else { "${core.plain(name)}  ${core.plain(path)}" },
+    }
+}
+
+// The content before and after an edit.
+fn Tools.change(t: Tools, name: str, args: std.json.Value) -> (str, str) needs { std.sys.Fs } fails { Trouble } {
+    let _ = arg(args, "path")?
+    let path = t.path(args).0
+    let old = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound && name == "write_file" { return ("", arg(args, "content")?) }
+            fail trouble("cannot read ${path}: ${kind}")
+        }
+        std.Malformed { .. } => fail trouble("${path} is not a text file"),
+    }
+    if name == "write_file" {
+        let .Some(h) = t.saw(path) else { fail trouble("read ${path} first, or use edit_file") }
+        if h != hash_of(old) { fail trouble("${path} changed after you read it. Read it again") }
+        return (old, arg(args, "content")?)
+    }
+    // Models write \n, but the file can use the line ends of Windows.
+    let windows = old.contains("\r\n")
+    let from = fitted(arg(args, "old")?, windows)
+    let to = fitted(arg(args, "new")?, windows)
+    if from.is_empty() { fail trouble("\"old\" is empty") }
+    let n = old.split(from).len() - 1
+    let all = item(args, "all").as_bool() ?? (item_text(args, "all") ?? "") == "true"
+    if n == 0 { fail trouble("\"old\" does not occur in the file") }
+    if n > 1 && !all { fail trouble("\"old\" occurs ${n} times. Include more text around it, or set \"all\" to true") }
+    let new = old.replace(from, to)
+    (old, new)
+}
+
+fn fitted(t: str, windows: bool) -> str { if windows { t.replace("\r\n", "\n").replace("\n", "\r\n") } else { t.clone() } }
+
+fn hash_of(t: str) -> str { std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(t))) }
+
+fn Tools.saw(t: Tools, path: str) -> Option<str> {
+    for s in t.seen { if s.0 == path { return .Some(s.1.clone()) } }
+    .None
+}
+
+fn Tools.see(mut t: Tools, path: str, text: str) {
+    t.seen.retain { s => s.0 != path }
+    t.seen.push((path.clone(), hash_of(text)))
+}
+
+// Writes into the file itself, so it keeps its permissions and links.
+fn write_in_place(path: str, text: str) needs { std.sys.Fs } fails { Trouble } {
+    try {
+        let folder = std.path.parent_in(std.path.host_flavor(), path) catch { _ => "" }
+        if !folder.is_empty() { std.sys.Fs.make_dir_all(folder)? }
+        let how: std.sys.OpenHow = if is_here(path) { .Truncate } else { .CreateNew }
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), how, 0x1b6)?
+        let done: Result<(), std.sys.IoError> = try std.sys.Fs.write_all(fd, std.bytes.of_str(text))
+        std.sys.Fs.close_quiet(move fd)
+        done?
+    } catch { std.sys.IoError { kind, .. } => fail trouble("cannot write ${path}: ${kind}") }
+}
+
+fn Tools.call(mut t: Tools, mut m: Mcp, name: str, args: std.json.Value, mut s: Screen) -> str needs { Win, Posix, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Signals, std.sys.FsSys, syntax.Parser } fails { Trouble } {
+    let path = t.path(args).0
+    match name {
+        "read_file" => {
+            // Not only an error: a pipe or a device would wait without end.
+            if !is_file(path) { fail trouble("cannot read ${path}: there is no such file") }
+            let text = try { std.sys.Fs.read_text(path)? } catch {
+                std.sys.IoError { kind, .. } => fail trouble("cannot read ${path}: ${kind}"),
+                std.Malformed { .. } => fail trouble("this is not a text file"),
+            }
+            t.see(path, text)
+            numbered(text, std.num.max(item(args, "start").as_u64() ?? 1, 1))
+        }
+        "list_folder" => {
+            let all = std.sys.Fs.list(path) catch { std.sys.IoError { kind, .. } => fail trouble("cannot list ${path}: ${kind}") }
+            let names = ["${e.name}${if e.kind is .Dir || e.kind is .Symlink && is_folder(join(path, e.name)) { "/" } else { "" }}" for e in all]
+            core.shorten(std.text.join(names, "\n"), MAX_RESULT)
+        }
+        "search" => t.search(path, arg(args, "text")?.lower(), mut s),
+        "edit_file" | "write_file" => {
+            let (old, new) = t.change(name, args)?
+            write_in_place(path, new)?
+            // An edit does not show the complete file, so it is not a read.
+            if name == "write_file" || (t.saw(path) ?? "") == hash_of(old) { t.see(path, new) }
+            "done"
+        }
+        "session_output" => t.output(args)?,
+        "load_skill" => {
+            let n = arg(args, "name")?
+            if t.skills.any({ x => x.name == n && x.hidden }) { fail trouble("only the user can start this skill") }
+            t.load_skill(n)?
+        }
+        "check_command" => {
+            let command = arg(args, "command")?
+            match check(command, t.shell, mut s) {
+                .None => "no problem found. This does not show that it does the right thing",
+                .Some(w) => if w.real.is_empty() { w.what.clone() } else { "${w.what}. These exist:\n${w.real.trim_end()}" },
+            }
+        }
+        "run" => run_command(arg(args, "command")?, t.folder, t.shell.path, mut s)?,
+        _ => {
+            for x in t.mcp { if x.full == name { return core.shorten(m.call(x, args, mut s)?, MAX_RESULT) } }
+            fail trouble("there is no tool named ${name}")
+        }
+    }
+}
+
+fn is_folder(path: str) -> bool needs { std.sys.Fs } { try { std.sys.Fs.stat(std.sys.Fs.resolve(path)?)?.kind is .Dir } catch { std.sys.IoError { .. } => false } }
+
+fn numbered(text: str, start: u64) -> str {
+    let lines = text.lines()
+    let out = ""
+    for i in (start - 1)..std.num.max(lines.len(), start - 1) {
+        if out.len() + lines[i].len() > MAX_RESULT && !out.is_empty() {
+            out.push("[${lines.len()} lines in total. Continue with start=${i + 1}]")
+            break
+        }
+        out.push("${i + 1}\t${core.shorten(lines[i], MAX_RESULT)}\n")
+    }
+    if out.is_empty() { "(empty)" } else { out }
+}
+
+fn Tools.output(t: Tools, args: std.json.Value) -> str needs { std.sys.Fs } fails { Trouble } {
+    let given = item(args, "number")
+    let digits_only = after(item_text(args, "number") ?? "", "#")
+    let n = given.as_u64() ?? (std.text.parse_u64(digits_only) catch { _ => fail trouble("the argument \"number\" is missing") })
+    let text: Option<str> = if t.outputs is .Some(d) { get(join(d, "${n}")) } else { .None }
+    let .Some(all) = text else { fail trouble("there is no saved output #${n}") }
+    let find = (item_text(args, "text") ?? "").lower()
+    let lines = [l.clone() for l in all.lines() if find.is_empty() || l.lower().contains(find)]
+    if lines.is_empty() { "nothing found" } else { core.condense(std.text.join(lines, "\n"), MAX_RESULT) }
+}
+
+fn Tools.load_skill(mut t: Tools, name: str) -> str needs { std.sys.Fs } fails { Trouble } {
+    for s in t.skills {
+        if s.name == name {
+            t.loaded.push(resolved(s.folder))
+            return s.load()?
+        }
+    }
+    fail trouble("there is no skill named ${name}")
+}
+
+fn Tools.search(t: Tools, path: str, text: str, mut s: Screen) -> str needs { Win, Posix, std.os.Libc, std.sys.Fs, std.sys.Stdio } {
+    let found: Vec<str> = []
+    search_in(path, [text.clone()], t.folder, mut found, mut s)
+    if !found.is_empty() { return core.shorten(std.text.join(found, "\n"), MAX_RESULT) }
+    // Small models often search for a description and not for exact text.
+    let words: Vec<str> = []
+    let word = ""
+    for c in "${text} ".chars() {
+        if std.text.is_alphanumeric(c) || c == '_' {
+            word.push_scalar(c)
+            continue
+        }
+        if word.len() > 2 { words.push(word.clone()) }
+        word = ""
+    }
+    if words.len() > 1 { search_in(path, words, t.folder, mut found, mut s) }
+    if found.is_empty() { return "nothing found. Try one shorter word, or use list_folder and read_file" }
+    "No line has this exact text. These lines have one of the words:\n${core.shorten(std.text.join(found, "\n"), MAX_RESULT)}"
+}
+
+// Lines with one of these words, in lower case.
+fn search_in(dir: str, words: Vec<str>, root: str, mut found: Vec<str>, mut s: Screen) needs { Win, Posix, std.os.Libc, std.sys.Fs, std.sys.Stdio } {
+    let all = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return }
+    for e in all {
+        if found.len() >= 80 || s.stopped() { return }
+        let path = join(dir, e.name)
+        if e.kind is .Dir && !one(e.name, SKIP) {
+            search_in(path, words, root, mut found, mut s)
+        } else if e.kind is .File && (size_of(path) ?? 0) < 2_000_000 {
+            let .Some(content) = get(path) else { continue }
+            let small = content.lower()
+            if !(words.any { w => small.contains(w) }) { continue }
+            let shown = if is_inside(root, path) { std.text.join(names_below(root, path), if on_windows() { "\\" } else { "/" }) } else { path }
+            let n: u64 = 0
+            let lines = content.lines()
+            for i in 0..lines.len() {
+                if n == 10 { break }
+                let l = lines[i].lower()
+                if !(words.any { w => l.contains(w) }) { continue }
+                found.push("${shown}:${i + 1}: ${core.shorten(lines[i].trim(), 200)}")
+                n += 1
+            }
+        }
+    }
+}
+
+fn run_command(command: str, folder: str, shell: str, mut s: Screen) -> str needs { Win, Posix, std.os.Libc, std.sys.Process, std.sys.Stdio } fails { Trouble } {
+    let c = in_shell(shell, command)
+    c.cwd = folder.clone()
+    // On Unix without a terminal, so that a question for a password fails and does not wait.
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .MergeStdout, own_group: true, reset_sigpipe: true, detached: !on_windows() }
+    let child = std.sys.spawn_io(c, options) catch { e => fail trouble("cannot start the shell: ${e}") }
+    let out = std.bytes.Bytes.new()
+    let began = std.perf.now_ns()
+    let end = ""
+    let open = true
+    while end.is_empty() {
+        if s.stopped() {
+            end = "[stopped by the user]"
+        } else if std.perf.now_ns() - began > TIME_LIMIT * 1000 * MS {
+            end = "[stopped after ${TIME_LIMIT} seconds]"
+        } else {
+            // Without output there is nothing to wait for, so look at the program itself more often.
+            if open { open = more_output(mut child, mut out, 20 * MS) }
+            let state: Result<Option<std.sys.Exit>, std.sys.IoError> = try child.wait_within(if open { 1 } else { 20 * MS })
+            match state {
+                .Ok(x) => if x is .Some(code) { end = "[exit code ${match code { .Code { code } => "${code}", _ => "-1" }}]" },
+                .Err(_) => end = "[exit code -1]",
+            }
+        }
+        s.draw()
+    }
+    // A program that stays in the background can keep the pipe open, so do not wait for its end.
+    while open {
+        let before = out.len()
+        open = more_output(mut child, mut out, 200 * MS) && out.len() > before
+    }
+    if end.starts_with("[exit") {
+        match std.sys.IoChild.detach(move child) {
+            .Ok(_) => {}
+            .Err(e) => {
+                let std.sys.IoDetachError { child, .. } = move e
+                std.sys.IoChild.abort(move child)
+            }
+        }
+    } else { std.sys.IoChild.abort(move child) }
+    "${core.condense(lossy(out.view_of()).replace("\r\n", "\n").trim_end(), MAX_RESULT)}\n${end}"
+}
+
+// False when there is no more output.
+fn more_output(mut child: std.sys.IoChild, mut out: std.bytes.Bytes, wait: u64) -> bool {
+    let got: Result<u64, std.sys.IoError> = try child.read_stdout_within(mut out, wait)
+    match got { .Ok(n) => n > 0, .Err(e) => e.kind is .TimedOut }
+}
+
+fn diff(old: str, new: str) -> str {
+    let (a, b) = (old.lines(), new.lines())
+    let most = std.num.min(a.len(), b.len())
+    let same: u64 = 0
+    while same < most && a[same] == b[same] { same += 1 }
+    let end: u64 = 0
+    while end < most - same && a[a.len() - 1 - end] == b[b.len() - 1 - end] { end += 1 }
+    let first = less(same, 2)
+    let rest = b.len() - end
+    let out = ""
+    diff_lines(mut out, a.slice(first, same), first, " ", "2")
+    diff_lines(mut out, a.slice(same, a.len() - end), same, "-", "31")
+    diff_lines(mut out, b.slice(same, rest), same, "+", "32")
+    diff_lines(mut out, b.slice(rest, std.num.min(rest + 2, b.len())), rest, " ", "2")
+    out
+}
+
+fn diff_lines(mut out: str, lines: Vec<str>, start: u64, sign: str, color: str) {
+    for i in 0..lines.len() {
+        out.push("\x1b[${color}m")
+        std.text.push_u64_pad_start(mut out, start + i + 1, 5, std.text.Char(32))
+        out.push(" ${sign} ${core.plain(lines[i])}${OFF}\n")
+    }
+}

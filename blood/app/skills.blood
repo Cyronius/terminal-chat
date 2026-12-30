@@ -1,0 +1,264 @@
+// Skills: instructions that the agent loads when it needs them. The same rules as src/skills.rs, 2026-12-30.
+namespace app
+
+// About 1,500 tokens, so a long list does not confuse a small model.
+const MAX_LIST: u64 = 6000
+const MAX_ABOUT: u64 = 160
+const MAX_FILES: u64 = 500
+
+// The text of skills/check-commands/SKILL.md. A test compares both.
+const CHECK_SKILL: str = r#"Commands:
+- You already know common commands such as ls, git status or python file.py. Run them directly.
+- Use check_command first if you are not sure that a program is installed, or that an option exists. It shows the real options.
+- If a command fails because of an unknown program or option, do not guess again. Use check_command, then correct the command.
+
+Results:
+- After a change, run the test or the program one time, or read the output file one time.
+- Do not say that something works before you saw it work. If you could not check it, say so."#
+
+@derive(Eq, Show)
+struct Skill {
+    name: str,
+    about: str = "",
+    folder: str,
+    // `disable-model-invocation: true` means that only the user can start it.
+    hidden: bool = false,
+}
+
+fn skill_folders(root: str) -> Vec<str> { [join(join(root, ".agents"), "skills"), join(join(root, ".claude"), "skills")] }
+
+// The project comes first, so its skills win when two names are equal.
+fn find_skills(project: str, home: str) -> Vec<Skill> needs { std.sys.Fs } {
+    let all: Vec<Skill> = []
+    for root in [(project.clone(), true), (home.clone(), false)] {
+        for place in skill_folders(root.0) {
+            let entries = std.sys.Fs.list(place) catch { std.sys.IoError { .. } => continue }
+            for e in entries {
+                let f = join(place, e.name)
+                // A link in a downloaded repo must not open a folder outside of it.
+                if root.1 && !is_inside(resolved(root.0), resolved(join(f, "SKILL.md"))) { continue }
+                let .Some(s) = read_skill(f) else { continue }
+                if !(all.any { a => a.name == s.name }) { all.push(s) }
+            }
+        }
+    }
+    all
+}
+
+fn good_name(n: str) -> bool { !n.is_empty() && n.len() <= 64 && has_only(n, "-_:") }
+
+// Only letters and numbers of ASCII, and these.
+fn has_only(n: str, more: str) -> bool {
+    for b in std.bytes.of_str(n) { if !(b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || has_byte(more, b)) { return false } }
+    true
+}
+
+fn read_skill(folder: str) -> Option<Skill> needs { std.sys.Fs } {
+    let .Some(text) = get(join(folder, "SKILL.md")) else { return .None }
+    let head = split_skill(text).0
+    let own = std.path.file_name_in(std.path.host_flavor(), folder) catch { std.NotFound {} => return .None }
+    let given = field(head, "name") ?? ""
+    let name = if good_name(given) { given } else { own }
+    if !good_name(name) { return .None }
+    .Some(Skill { name, about: field(head, "description") ?? "", folder: folder.clone(), hidden: (field(head, "disable-model-invocation") ?? "") == "true" })
+}
+
+// The settings between the two "---" lines, and the instructions after them.
+fn split_skill(text: str) -> (str, str) {
+    let text = after(text, "\u{feff}")
+    if !text.starts_with("---\n") && !text.starts_with("---\r") { return ("", text) }
+    let rest = text[3..text.len()].clone()
+    let at = rest.find("\n---") catch { std.NotFound {} => return ("", text) }
+    (rest[0..at].clone(), after(rest[(at + 4)..rest.len()], "-").trim_start())
+}
+
+// Reads one simple YAML value. Text can continue on indented lines.
+fn field(head: str, name: str) -> Option<str> {
+    let lines = head.lines()
+    let at = lines.find_index { l => l.starts_with(name) && l[name.len()..l.len()].trim_start().starts_with(":") } ?? return .None
+    let first = lines[at][(before(lines[at], ":").len() + 1)..lines[at].len()].trim()
+    let words: Vec<str> = []
+    if !one(first, [">", "|", ">-", "|-", ">+", "|+"]) { words.push(first) }
+    for l in lines.slice(at + 1, lines.len()) {
+        if l.trim().is_empty() { continue }
+        if !l.starts_with(" ") && !l.starts_with("\t") { break }
+        words.push(l.trim())
+    }
+    let all = std.text.join(words, " ")
+    for q in ["\"", "'"] { if all.len() > 1 && all.starts_with(q) && all.ends_with(q) { return .Some(all[1..(all.len() - 1)].clone()) } }
+    .Some(all)
+}
+
+// One line for each skill. The model sees only this until it loads one.
+fn skill_list(skills: Vec<Skill>) -> str {
+    let out = ""
+    for s in skills {
+        if s.hidden { continue }
+        let about = std.text.join(std.text.split_whitespace(core.plain(s.about)), " ")
+        let short = first_chars(about, MAX_ABOUT)
+        let line = "- ${s.name}: ${short}${if short.len() < about.len() { "..." } else { "" }}\n"
+        if out.len() + line.len() > MAX_LIST { break }
+        out.push(line)
+    }
+    out
+}
+
+// The skill that the agent always has. The user can replace it, but a downloaded project cannot.
+fn always(home: str) -> str needs { std.sys.Fs } {
+    for f in skill_folders(home) { if get(join(join(f, "check-commands"), "SKILL.md")) is .Some(t) { return split_skill(t).1.trim() } }
+    CHECK_SKILL
+}
+
+fn Skill.load(s: Skill) -> str needs { std.sys.Fs } fails { Trouble } {
+    let .Some(text) = get(join(s.folder, "SKILL.md")) else { fail trouble("cannot read the skill ${s.name}") }
+    "Skill ${s.name}. Its files are in ${s.folder}\n\n${split_skill(text).1.trim()}"
+}
+
+// "/pdf merge these" is the skill "pdf" and a task. "/etc/hosts is empty" is only text.
+fn asked_skill(text: str, skills: Vec<Skill>) -> Option<(str, str)> fails { Trouble } {
+    if !text.starts_with("/") { return .None }
+    let (name, task) = cut_word(text[1..text.len()])
+    if !good_name(name) { return .None }
+    for s in skills { if s.name.lower() == name.lower() { return .Some((s.name.clone(), task)) } }
+    fail trouble("there is no skill named ${name}. Type / and press Tab to see the names")
+}
+
+// The clone address, and the folder in the repo.
+fn github(address: str) -> Option<(str, str)> {
+    let path = address.clone()
+    if address.contains("://") {
+        if !address.starts_with("https://") { return .None }
+        path = path[8..path.len()].clone()
+        if path.starts_with("www.") { path = path[4..path.len()].clone() }
+        if !path.starts_with("github.com/") { return .None }
+    }
+    if path.starts_with("github.com/") { path = path[11..path.len()].clone() }
+    while path.ends_with("/") { path = path[0..(path.len() - 1)].clone() }
+    let parts = path.split("/")
+    if parts.len() < 2 || !(parts.all { p => !p.is_empty() && !p.starts_with("-") && !p.starts_with(".") && has_only(p, "-_.") }) { return .None }
+    let from: u64 = if parts.len() > 2 && (parts[2] == "tree" || parts[2] == "blob") { 4 } else { 2 }
+    let inside = parts.slice(std.num.min(from, parts.len()), parts.len())
+    if !inside.is_empty() && inside[inside.len() - 1] == "SKILL.md" { inside.truncate(inside.len() - 1) }
+    let repo = if parts[1].ends_with(".git") { parts[1][0..(parts[1].len() - 4)].clone() } else { parts[1].clone() }
+    .Some(("https://github.com/${parts[0]}/${repo}.git", std.text.join(inside, "/")))
+}
+
+fn add_skill(from: str, home: str, mut s: Screen) needs { Win, Posix, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Threads, std.sys.Signals, std.sys.FsSys, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { Trouble } {
+    if is_folder(from) { return add_from(resolved(from), from, home, mut s)? }
+    let .Some((url, inside)) = github(from) else { fail trouble("${from} is not a folder and not a GitHub address") }
+    let .Some(git) = which("git") else { fail trouble("git is not installed") }
+    let dir = private_folder(join(std.sys.temp_dir(), "a-skill-${std.sys.Process.pid()}")) catch { e => fail io_trouble(e) }
+    let done: Result<(), Trouble> = try {
+        clone_repo(git, url, dir, mut s)?
+        add_from(if inside.is_empty() { dir.clone() } else { join(dir, inside) }, from, home, mut s)?
+    }
+    drop_clone(dir)
+    done?
+}
+
+fn clone_repo(git: str, url: str, dir: str, mut s: Screen) needs { Win, Posix, std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Signals, std.sys.FsSys } fails { Trouble } {
+    s.set_status("Downloading ${url}...")
+    let c = std.sys.command(git)
+    c.args = ["-c", "core.symlinks=false", "clone", "--quiet", "--depth", "1", "--no-recurse-submodules", "--", url.clone(), dir.clone()]
+    c.env = .Some(with_env([("GIT_TERMINAL_PROMPT", "0"), ("GIT_LFS_SKIP_SMUDGE", "1")]))
+    let done = program(c, "", 0, mut s)
+    s.end_status()
+    let .Some(d) = done else { fail trouble("cannot start git") }
+    if d.code != 0 { fail trouble("cannot download ${url}: ${core.plain(d.err.trim())}") }
+}
+
+// The environment of this program with these values.
+fn with_env(more: Vec<(str, str)>) -> Vec<str> needs { std.sys.Env } {
+    let all = ["${v.0}=${v.1}" for v in std.sys.Env.vars() if !v.0.is_empty() && !(more.any { m => if on_windows() { std.text.eq_ignore_ascii_case(m.0, v.0) } else { m.0 == v.0 } })]
+    for m in more { all.push("${m.0}=${m.1}") }
+    all
+}
+
+// Git makes its files read-only, and Windows does not delete those.
+fn drop_clone(dir: str) needs { std.sys.Fs } {
+    if on_windows() { make_writable(dir) }
+    drop_folder(dir)
+}
+
+fn make_writable(dir: str) needs { std.sys.Fs } {
+    let all = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return }
+    for e in all {
+        let path = join(dir, e.name)
+        if e.kind is .Dir { make_writable(path) }
+        if !(e.kind is .File) { continue }
+        let fd = std.sys.Fs.open(path, .Read) catch { std.sys.IoError { .. } => continue }
+        let _ = try std.sys.set_file_mode(fd, 0x1b6)
+        std.sys.Fs.close_quiet(move fd)
+    }
+}
+
+fn add_from(start: str, from: str, home: str, mut s: Screen) needs { Win, Posix, std.os.Libc, std.sys.Fs, std.sys.Stdio } fails { Trouble } {
+    let skills: Vec<Skill> = []
+    look_for_skills(start, 0, mut skills)
+    if skills.is_empty() { fail trouble("there is no SKILL.md in ${from}") }
+    let picked: Vec<u64> = [0]
+    if skills.len() > 1 {
+        let rows = [row("", x.name, core.plain(x.about)) for x in skills]
+        picked = check_list("Which skills do you want to add?", rows, Vec.filled(rows.len(), false), mut s) ?? []
+    }
+    if picked.is_empty() { say("Nothing was added.") }
+    for i in picked { add_one(skills[i], home, mut s)? }
+}
+
+fn add_one(k: Skill, home: str, mut s: Screen) needs { Win, Posix, std.os.Libc, std.sys.Fs, std.sys.Stdio } fails { Trouble } {
+    let to = join(skill_folders(home)[0], k.name.replace(":", "-"))
+    if is_here(to) { fail trouble("${to} already exists. Remove it first") }
+    let list: Vec<(str, u64)> = []
+    skill_files(k.folder, "", mut list)?
+    print("${k.name}: ${core.plain(k.about)}\n\n")
+    for f in list.slice(0, std.num.min(list.len(), 40)) {
+        let size = ""
+        std.text.push_pad_start(mut size, kilobytes(f.1), 7, std.text.Char(32))
+        print("  ${size} KB  ${core.plain(f.0)}\n")
+    }
+    if list.len() > 40 { print("  and ${list.len() - 40} more\n") }
+    let lines = core.plain(k.load()?).lines()
+    print("\n${std.text.join(lines.slice(std.num.min(2, lines.len()), std.num.min(14, lines.len())), "\n")}\n")
+    hint("\nA skill gives instructions to the agent. Add only skills that you trust.")
+    let rows: Vec<Row> = [row("", "No", ""), row("", "Yes, add it", to)]
+    if (choose("Add this skill?", rows, 0, mut s) ?? 0) != 1 {
+        say("Nothing was added.")
+        return
+    }
+    copy_skill(k.folder, to, list)?
+    say("Added. Use it with `a --agent /${k.name} <task>`.")
+}
+
+fn kilobytes(n: u64) -> str { "${n / 1000}.${n % 1000 / 100}" }
+
+fn copy_skill(from: str, to: str, list: Vec<(str, u64)>) needs { std.sys.Fs } fails { Trouble } {
+    for f in list {
+        let target = join(to, f.0)
+        try {
+            std.sys.Fs.make_dir_all(std.path.parent_in(std.path.host_flavor(), target) ?? to)?
+            let _ = std.sys.Fs.copy_file(join(from, f.0), target)?
+        } catch { std.sys.IoError { kind, .. } => fail trouble("cannot write ${target}: ${kind}") }
+    }
+}
+
+fn look_for_skills(dir: str, depth: u64, mut found: Vec<Skill>) needs { std.sys.Fs } {
+    if read_skill(dir) is .Some(s) {
+        found.push(s.clone())
+        return
+    }
+    if depth == 4 { return }
+    let all = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return }
+    for e in all { if e.kind is .Dir && e.name != ".git" { look_for_skills(join(dir, e.name), depth + 1, mut found) } }
+}
+
+// Links are left out, because they could copy a private file into the skill.
+fn skill_files(root: str, below: str, mut list: Vec<(str, u64)>) needs { std.sys.Fs } fails { Trouble } {
+    let dir = if below.is_empty() { root.clone() } else { join(root, below) }
+    let all = std.sys.Fs.list(dir) catch { e => fail io_trouble(e) }
+    for e in all {
+        let name = if below.is_empty() { e.name.clone() } else { join(below, e.name) }
+        if e.kind is .Dir && e.name != ".git" { skill_files(root, name, mut list)? }
+        if e.kind is .File { list.push((name, size_of(join(root, name)) ?? 0)) }
+        if list.len() > MAX_FILES { fail trouble("the skill has more than ${MAX_FILES} files") }
+    }
+}

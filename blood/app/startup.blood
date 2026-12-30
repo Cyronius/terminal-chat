@@ -1,0 +1,248 @@
+// Starts `a` with each new terminal window: some lines in the startup files of the shells. The same as src/startup.rs, 2026-12-30.
+namespace app
+
+const START: str = "# >>> a >>>"
+const NOTE: str = "# Starts `a` in each new terminal window. `a --startup off` removes these lines."
+const END: str = "# <<< a <<<"
+// The mark of UTF-8 at the start of a file, with each byte as one character.
+const BOM: str = "\u{ef}\u{bb}\u{bf}"
+
+struct StartFile {
+    shell: str,
+    file: str,
+    block: str,
+    // Bash reads only this file in a login shell, so a new one must also load .bashrc.
+    login: bool = false,
+    // PowerShell ignores startup files on a new Windows until the user allows them.
+    blocked: bool = false,
+}
+
+fn startup_on(mut s: Screen) needs { Win, Posix, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Threads, std.sys.Signals, std.sys.FsSys, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { Trouble } {
+    let exe = std.sys.Process.self_path() catch { e => fail io_trouble(e) }
+    let done: Vec<StartFile> = []
+    let failed = false
+    for p in start_files(exe) {
+        if p.blocked && !allow_powershell(p.shell, mut s) {
+            say("${p.shell} does not run startup files on this computer, so `a` does not start with it.")
+            hint("  To allow your own files: Set-ExecutionPolicy -Scope CurrentUser RemoteSigned")
+            continue
+        }
+        let changed: Result<bool, Trouble> = try change_file(p.file, .Some((p.block.clone(), p.login)))
+        match changed {
+            .Ok(_) => done.push(StartFile { shell: p.shell.clone(), file: p.file.clone(), block: "" }),
+            .Err(e) => {
+                failed = true
+                say(e.text)
+            }
+        }
+    }
+    let names = [p.shell.clone() for p in done]
+    names.dedup()
+    if names.is_empty() { fail Trouble { text: "no startup file was changed" } }
+    say("`a` starts with each new window of ${std.text.join(names, " and ")}.")
+    for p in done { hint("  ${p.file}") }
+    if failed { fail Trouble { text: "some startup files were not changed" } }
+}
+
+fn startup_off() needs { Win, Posix, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Threads, std.sys.Signals, std.sys.FsSys, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { Trouble } {
+    let (any, failed) = (false, false)
+    for p in start_files("a") {
+        let changed: Result<bool, Trouble> = try change_file(p.file, .None)
+        match changed {
+            .Ok(yes) => if yes {
+                any = true
+                hint("  ${p.file}")
+            },
+            .Err(e) => {
+                failed = true
+                say(e.text)
+            }
+        }
+    }
+    if failed { fail Trouble { text: "some startup files were not changed" } }
+    say(if any { "`a` does not start by itself now." } else { "`a` did not start by itself." })
+}
+
+fn startup_is_on() -> bool needs { Win, Posix, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Threads, std.sys.Signals, std.sys.FsSys, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } {
+    for p in start_files("a") {
+        let b: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(p.file)
+        if b is .Ok(all) { if decode_file(all).0.contains(START) { return true } }
+    }
+    false
+}
+
+fn start_files(exe: str) -> Vec<StartFile> needs { Win, Posix, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Threads, std.sys.Signals, std.sys.FsSys, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } {
+    let all: Vec<StartFile> = []
+    if on_windows() {
+        for x in [("PowerShell", "powershell.exe"), ("PowerShell 7", "pwsh.exe")] {
+            if powershell_file(x.1) is .Some(f) { all.push(StartFile { shell: x.0.clone(), file: f.0.clone(), block: powershell_block(exe, home()), blocked: f.1 }) }
+        }
+    }
+    let shell = std.sys.Env.var("SHELL") ?? ""
+    let bashrc = join(home(), ".bashrc")
+    if (if on_windows() { is_file(git_bash()) } else { is_file(bashrc) || shell.ends_with("/bash") }) {
+        let name = if on_windows() { "Git Bash" } else { "Bash" }
+        all.push(StartFile { shell: name.clone(), file: bashrc, block: bash_block(exe) })
+        // These systems open each window as a login shell.
+        if !(std.os.target() is .Linux) {
+            let first = join(home(), ".bash_profile")
+            for f in [".profile", ".bash_login", ".bash_profile"] { if is_file(join(home(), f)) { first = join(home(), f) } }
+            all.push(StartFile { shell: name, file: first, block: bash_block(exe), login: true })
+        }
+    }
+    let zshrc = join(std.sys.Env.var("ZDOTDIR") ?? home(), ".zshrc")
+    if !on_windows() && (is_file(zshrc) || shell.ends_with("/zsh")) { all.push(StartFile { shell: "Zsh", file: zshrc, block: zsh_block(exe) }) }
+    all
+}
+
+// The startup file of a PowerShell, and if Windows blocks it.
+fn powershell_file(name: str) -> Option<(str, bool)> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let path = which(name) ?? return .None
+    // The policy of this process does not count, because a new window does not have it.
+    let ask = "[Console]::OutputEncoding = [Text.Encoding]::UTF8\n$$PROFILE\n(Get-ExecutionPolicy -List | Where-Object { $$_.Scope -ne 'Process' -and $$_.ExecutionPolicy -ne 'Undefined' } | Select-Object -First 1).ExecutionPolicy"
+    let done = std.sys.Process.run_status(in_shell(path, ask)) catch { std.sys.IoError { .. } => return .None }
+    let lines = done.stdout.replace("\u{feff}", "").lines()
+    // Tests must not change the real file.
+    let file = std.sys.Env.var("A_POWERSHELL_PROFILE") ?? (if lines.is_empty() { "" } else { lines[0].trim() })
+    let policy = if lines.len() > 1 { lines[1].trim() } else { "" }
+    if !std.path.OsPath.from_str(file).is_absolute_in(.Windows) { return .None }
+    .Some((file, one(policy, ["", "Restricted", "AllSigned"])))
+}
+
+fn allow_powershell(shell: str, mut s: Screen) -> bool needs { Win, Posix, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Threads, std.sys.Signals, std.sys.FsSys, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } {
+    if !is_terminal() { return false }
+    let rows: Vec<Row> = [
+        row("", "No", "`a` does not start with PowerShell"),
+        row("", "Yes, allow my own files", "Set-ExecutionPolicy -Scope CurrentUser RemoteSigned"),
+    ]
+    if choose("Windows does not let ${shell} run startup files. Do you want to allow them?", rows, 0, mut s) != .Some(1) { return false }
+    let name = if shell == "PowerShell" { "powershell.exe" } else { "pwsh.exe" }
+    let _ = try std.sys.Process.run_status(in_shell(name, "Set-ExecutionPolicy -Scope CurrentUser RemoteSigned -Force"))
+    // A company policy can win, so the result decides.
+    if powershell_file(name) is .Some(f) { !f.1 } else { false }
+}
+
+fn bash_block(exe: str) -> str {
+    let a = Kind.Bash.quote(exe.replace("\\", "/"))
+    // `-c` runs one command, and a session would block it.
+    "${START}\n${NOTE}\ncase $$- in *c*) ;; *i*) [ -x ${a} ] && ${a} --init && exit ;; esac\n${END}\n"
+}
+
+fn zsh_block(exe: str) -> str {
+    let a = Kind.Zsh.quote(exe)
+    "${START}\n${NOTE}\n[[ -o interactive && -z $$ZSH_EXECUTION_STRING && -x ${a} ]] && ${a} --init && exit\n${END}\n"
+}
+
+fn powershell_block(exe: str, home: str) -> str {
+    // PowerShell 5.1 reads a file without a mark as ANSI, so a user name with an accent must not be in it.
+    let inside = !home.is_empty() && exe.lower().starts_with("${home.lower()}\\")
+    let a = if inside { "\"$$env:USERPROFILE${exe[home.len()..exe.len()].clone().replace("`", "``").replace("$$", "`$$")}\"" } else { Kind.PowerShell.quote(exe) }
+    // With other arguments, PowerShell runs one command, and a session would block it. `exit` does not close it here.
+    let one_command = "([Environment]::GetCommandLineArgs() | Select-Object -Skip 1 | Where-Object { $$_ -notmatch '^-(NoLogo|NoExit)$$' })"
+    "${START}\n${NOTE}\nif ((Test-Path ${a}) -and -not ${one_command}) {\n    & ${a} --init\n    if ($$?) { [Environment]::Exit(0) }\n}\n${END}\n"
+}
+
+// The parts of a text with their line ends.
+fn lines_with_ends(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let rest = text.clone()
+    while !rest.is_empty() {
+        let at = try { rest.find("\n")? + 1 } catch { std.NotFound {} => rest.len() }
+        out.push(rest[0..at].clone())
+        rest = rest[at..rest.len()].clone()
+    }
+    out
+}
+
+fn without_block(text: str) -> str fails { Trouble } {
+    let left = ""
+    let inside = false
+    for l in lines_with_ends(text) {
+        let mark = l.starts_with(BOM)
+        let word = (if mark { l[BOM.len()..l.len()].clone() } else { l.clone() }).trim()
+        if !inside && word == START {
+            inside = true
+            if mark { left.push(BOM) }
+        } else if inside && word == END { inside = false } else if !inside { left.push(l) }
+    }
+    if inside { fail Trouble { text: "the lines of `a` have no end. Remove them by hand" } }
+    left
+}
+
+// First, so that the outer shell does not load what the session loads again.
+fn with_block(text: str, block: str) -> str {
+    let mark = if text.starts_with(BOM) { BOM.len() } else { 0 }
+    // PowerShell allows `using` only before all other lines.
+    let (at, end) = (mark, mark)
+    for l in lines_with_ends(text[mark..text.len()].clone()) {
+        end += l.len()
+        let word = l.trim().lower()
+        if word.starts_with("using ") { at = end } else if !word.is_empty() && !word.starts_with("#") { break }
+    }
+    let new = if text.contains("\r\n") { "\r\n" } else { "\n" }
+    let gap = if at > mark && !text[0..at].ends_with("\n") { new } else { "" }
+    "${text[0..at]}${gap}${block.replace("\n", new)}${text[at..text.len()]}"
+}
+
+// Every byte becomes one character, so text in an unknown encoding stays the same. True means UTF-16.
+fn decode_file(b: Vec<u8>) -> (str, bool) {
+    if b.len() >= 2 && b[0] == 0xff && b[1] == 0xfe {
+        let units: Vec<u16> = []
+        let i: u64 = 2
+        while i + 1 < b.len() {
+            units.push(b[i].to_u16() + (b[i + 1].to_u16() << 8))
+            i += 2
+        }
+        return (std.sys.utf16_to_utf8(units) catch { _ => "" }, true)
+    }
+    let out = ""
+    for x in b { out.push_scalar(std.text.Char(x.to_u32())) }
+    (out, false)
+}
+
+fn encode_file(text: str, wide: bool) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if wide {
+        out = [0xff, 0xfe]
+        let units = std.sys.utf8_to_utf16_nul(text)
+        for i in 0..(units.len() - 1) { out.push_u16_le(units[i]) }
+        return out
+    }
+    for c in text.chars() {
+        // The path of the program can have other characters.
+        if c < 256 { out.push(c.to_u8()) } else { let _ = out.push_scalar(c) }
+    }
+    out
+}
+
+// Puts the lines into the file, or takes them out for None. True when the file changed. A file that has only our lines goes away with them.
+fn change_file(file: str, block: Option<(str, bool)>) -> bool needs { std.sys.Fs } fails { Trouble } {
+    let old: Vec<u8> = try { std.sys.Fs.read(file)? } catch {
+        std.sys.IoError { kind, .. } => if kind is .NotFound { [] } else { fail Trouble { text: "cannot read ${file}: ${kind}" } },
+    }
+    let (text, wide) = decode_file(old)
+    let new = without_block(text) catch { e => fail Trouble { text: "${file}: ${e.text}" } }
+    if block is .Some(b) {
+        let lines = b.0.clone()
+        if b.1 && new.trim().is_empty() { lines = lines.replace(END, "[ -f ~/.bashrc ] && . ~/.bashrc\n${END}") }
+        new = with_block(new, lines)
+    }
+    let bytes = encode_file(new, wide)
+    if bytes == old { return false }
+    let rest = (if new.starts_with(BOM) { new[BOM.len()..new.len()].clone() } else { new.clone() }).trim()
+    if rest.is_empty() {
+        std.sys.Fs.remove(file) catch { e => fail io_trouble(e) }
+        return true
+    }
+    std.sys.Fs.make_dir_all(std.path.parent_in(std.path.host_flavor(), file) ?? "") catch { e => fail io_trouble(e) }
+    // In place, because the file can be a link to a folder with settings, and it must keep its permissions.
+    overwrite(file, bytes) catch { e => fail Trouble { text: "cannot write ${file}: ${e.kind}" } }
+    true
+}
+
+fn overwrite(file: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(file, .Truncate)?
+    let done: Result<(), std.sys.IoError> = try std.sys.Fs.write_all(fd, bytes)
+    std.sys.Fs.close_quiet(move fd)
+    done?
+}

@@ -1,0 +1,702 @@
+// The faux Unix of the web demo: a small shell with files in memory, 2026-12-28.
+namespace faux
+
+@derive(Copy, Eq) pub enum Scene { Script, Disk, Push }
+
+pub struct Out { pub text: str = "", pub errors: str = "", pub code: i32 = 0 }
+
+pub struct Shell {
+    pub cwd: str
+    pub files: Files
+    pub scene: Scene
+    pub code: i32 = 0
+    pub history: Vec<str> = []
+    // Bytes on the disk that no visitor can see or delete.
+    priv base: u64 = 0
+    priv ahead: u64 = 1
+    priv behind: u64 = 1
+}
+
+const SPACE: std.text.Char = 32
+const DISK: u64 = 53_687_091_200
+
+fn say(text: str) -> Out { Out { text: "${text}\n" } }
+
+fn bad(code: i32, text: str) -> Out { Out { errors: "${text}\n", code } }
+
+fn no_file(program: str, path: str) -> Out { bad(1, "${program}: ${path}: No such file or directory") }
+
+// One line, as a visitor types it.
+pub fn Shell.run(mut s: Shell, line: str) -> Out {
+    if !line.trim().is_empty() { s.history.push(line.trim()) }
+    let toks = words(line) catch { Bad { why } => return s.end(bad(2, "sh: ${why}")) }
+    let all = Out {}
+    let from: u64 = 0
+    let skip = false
+    for i in 0..=toks.len() {
+        let op = if i == toks.len() { ";" } else if toks[i] is .Op(o) { o.clone() } else { "" }
+        if op != ";" && op != "&&" && op != "||" { continue }
+        if !skip && i > from {
+            let one = s.pipeline(toks.slice(from, i))
+            all.text.push(one.text)
+            all.errors.push(one.errors)
+            all.code = one.code
+        }
+        skip = (op == "&&" && all.code != 0) || (op == "||" && all.code == 0)
+        from = i + 1
+    }
+    s.end(move all)
+}
+
+priv fn Shell.end(mut s: Shell, move out: Out) -> Out {
+    s.code = out.code
+    out
+}
+
+priv fn Shell.pipeline(mut s: Shell, toks: Vec<Tok>) -> Out {
+    let input = ""
+    let errors = ""
+    let from: u64 = 0
+    for i in 0..=toks.len() {
+        let last = i == toks.len()
+        if !last {
+            if toks[i] is .Op(o) { if o != "|" { continue } } else { continue }
+        }
+        let one = s.stage(toks.slice(from, i), input)
+        errors.push(one.errors)
+        if last { return Out { text: one.text.clone(), errors, code: one.code } }
+        input = one.text.clone()
+        from = i + 1
+    }
+    Out {}
+}
+
+// One program with its files for input and output.
+priv fn Shell.stage(mut s: Shell, toks: Vec<Tok>, input: str) -> Out {
+    let args: Vec<str> = []
+    let input = input.clone()
+    let target = ""
+    let append = false
+    let quiet = false
+    let merge = false
+    let i: u64 = 0
+    while i < toks.len() {
+        match toks[i] {
+            .Word { text, glob } => args.append_move(s.expand(text, glob)),
+            .Op(o) => {
+                let next = if i + 1 < toks.len() {
+                    match toks[i + 1] { .Word { text, .. } => text.clone(), .Op(_) => "" }
+                } else { "" }
+                if next.is_empty() { return bad(2, "sh: syntax error near `${o}`") }
+                if o == "<" {
+                    match s.files.read(resolve(s.cwd, tilde(next))) { .Some(t) => input = t.clone(), .None => return no_file("sh", next) }
+                } else if o == "2>&" || o == ">&" {
+                    merge = true
+                } else if o == "2>" || o == "2>>" {
+                    quiet = true
+                } else {
+                    target = next.clone()
+                    append = o == ">>"
+                }
+                i += 1
+            }
+        }
+        i += 1
+    }
+    if args.is_empty() { return if target.is_empty() { bad(2, "sh: syntax error") } else { s.save(target, "", append) } }
+    let out = s.program(args, input)
+    if quiet { out.errors.clear() }
+    if merge {
+        out.text.push(out.errors)
+        out.errors.clear()
+    }
+    if target.is_empty() || target == "/dev/null" {
+        if !target.is_empty() { out.text.clear() }
+        return move out
+    }
+    let saved = s.save(target, out.text, append)
+    if saved.code != 0 { return move saved }
+    out.text.clear()
+    out
+}
+
+priv fn Shell.save(mut s: Shell, name: str, text: str, append: bool) -> Out {
+    let path = resolve(s.cwd, tilde(name))
+    if s.files.is_dir(path) { return bad(1, "sh: ${name}: Is a directory") }
+    if !s.files.is_dir(parent(path)) { return no_file("sh", name) }
+    let old = if append { s.files.read(path) ?? "" } else { "" }
+    if s.free() < 4096 { return bad(1, "sh: write error: No space left on device") }
+    s.files.write(path, "${old}${text}")
+    Out {}
+}
+
+priv fn Shell.used(s: Shell) -> u64 { s.base + s.files.weight("/") }
+
+priv fn Shell.free(s: Shell) -> u64 { if s.used() >= DISK { 0 } else { DISK - s.used() } }
+
+fn tilde(word: str) -> str {
+    if word == "~" || word.starts_with("~/") { "${HOME}${word[1..word.len()]}" } else { word.clone() }
+}
+
+priv fn Shell.expand(s: Shell, word: str, glob: bool) -> Vec<str> {
+    if !glob { return [word.clone()] }
+    let word = tilde(word).replace("$$?", "${s.code}").replace("$$HOME", HOME).replace("$$USER", "you").replace("$$PWD", s.cwd)
+    if !word.contains("*") && !word.contains("?") { return [move word] }
+    let want = resolve(s.cwd, word).split("/")
+    let whole = word.starts_with("/")
+    let out: Vec<str> = []
+    for p in s.files.below("/") {
+        let have = p.split("/")
+        if have.len() != want.len() { continue }
+        let fit = true
+        for k in 0..have.len() {
+            let hidden = have[k].starts_with(".") && !want[k].starts_with(".")
+            if hidden || !matches(want[k], have[k]) { fit = false }
+        }
+        if fit { out.push(if whole { p.clone() } else { near(s.cwd, p) }) }
+    }
+    if out.is_empty() { [move word] } else { out }
+}
+
+// The path as seen from the current folder.
+fn near(cwd: str, path: str) -> str {
+    let start = if cwd == "/" { "/" } else { "${cwd}/" }
+    if path.starts_with(start) { path[start.len()..path.len()].clone() } else { path.clone() }
+}
+
+struct Args { flags: str = "", rest: Vec<str> = [], number: Option<u64> = .None }
+
+// `-la` and `-l -a` are the same. `-n 5`, `-n5` and `-5` give a number.
+fn options(args: Vec<str>, known: str) -> Args fails { Bad } {
+    let a = Args {}
+    let only_files = false
+    let i: u64 = 1
+    while i < args.len() {
+        let w = args[i].clone()
+        i += 1
+        if only_files || !w.starts_with("-") || w == "-" { a.rest.push(move w); continue }
+        if w == "--" { only_files = true; continue }
+        if w.starts_with("--") {
+            let short = match w {
+                "--help" => fail Bad { why: "see `help`" }
+                "--all" => "a"
+                "--recursive" => "r"
+                "--force" => "f"
+                "--reverse" => "r"
+                "--summarize" => "s"
+                "--human-readable" => "h"
+                "--human-numeric-sort" => "h"
+                "--apparent-size" => ""
+                "--parents" => "p"
+                _ => fail Bad { why: "unrecognized option '${w}'" }
+            }
+            a.flags.push(short)
+            continue
+        }
+        let digits = ""
+        for c in w[1..w.len()].chars() {
+            if c >= 48 && c <= 57 { digits.push_scalar(c) } else {
+                let one = ""
+                one.push_scalar(c)
+                if !known.contains(one) { fail Bad { why: "invalid option -- '${one}'" } }
+                a.flags.push(one)
+            }
+        }
+        let wants = w.ends_with("n") && known.contains("N") || w.ends_with("d") && known.contains("D")
+        if digits.is_empty() && wants && i < args.len() {
+            digits = args[i].clone()
+            i += 1
+        }
+        if !digits.is_empty() { a.number = .Some(std.num.parse_u64(digits) catch { _ => fail Bad { why: "invalid number: '${digits}'" } }) }
+    }
+    a
+}
+
+const NAMES: [str; 24] = ["cat", "cd", "clear", "cp", "df", "du", "echo", "find", "git", "grep", "head", "help", "history", "ls", "mkdir", "mv", "pwd", "python", "rm", "sort", "tail", "touch", "wc", "whoami"]
+
+pub fn is_program(name: str) -> bool { NAMES.to_vec().contains(name) || name == "python3" || name == "cls" }
+
+priv fn Shell.program(mut s: Shell, args: Vec<str>, input: str) -> Out {
+    let name = args[0]
+    let known = match name {
+        "ls" => "alh1RrtS"
+        "du" => "ashcdD"
+        "df" => "hT"
+        "head" => "nN"
+        "tail" => "nN"
+        "sort" => "rhnuk"
+        "wc" => "lwc"
+        "grep" => "inrRvlE"
+        "rm" => "rRfvi"
+        "cp" => "rRav"
+        "mv" => "vf"
+        "mkdir" => "pv"
+        "cat" => "n"
+        _ => ""
+    }
+    // These read their own options.
+    match name {
+        "echo" => return say(std.text.join(args.slice(1, args.len()), " "))
+        "git" => return s.git(args)
+        "python" => return s.python(args)
+        "python3" => return s.python(args)
+        "find" => return s.find(args)
+        "pwd" => return say(s.cwd)
+        "whoami" => return say("you")
+        "clear" => return Out {}
+        "cls" => return Out {}
+        "help" => return say("Commands: ${std.text.join(NAMES.to_vec(), " ")}\nAlso | > >> && ; * and quotes. Type `a <question>` to ask.")
+        _ => {}
+    }
+    if !is_program(name) { return bad(127, "sh: ${name}: command not found") }
+    let a = options(args, known) catch { Bad { why } => return bad(2, "${name}: ${why}") }
+    match name {
+        "cd" => s.cd(a)
+        "ls" => s.ls(a)
+        "cat" => s.cat(a, input)
+        "head" => s.part(a, input, true)
+        "tail" => s.part(a, input, false)
+        "wc" => s.wc(a, input)
+        "sort" => s.sort(a, input)
+        "grep" => s.grep(a, input)
+        "mkdir" => s.mkdir(a)
+        "touch" => s.touch(a)
+        "rm" => s.rm(a)
+        "cp" => s.transfer("cp", a)
+        "mv" => s.transfer("mv", a)
+        "df" => s.df()
+        "du" => s.du(a)
+        "history" => {
+            let out = ""
+            for i in 0..s.history.len() { out.push("  ${i + 1}  ${s.history[i]}\n") }
+            Out { text: out }
+        }
+        _ => bad(127, "sh: ${name}: command not found")
+    }
+}
+
+priv fn Shell.cd(mut s: Shell, a: Args) -> Out {
+    let to = if a.rest.is_empty() { HOME.clone() } else { resolve(s.cwd, a.rest[0]) }
+    if !s.files.exists(to) { return no_file("cd", a.rest[0]) }
+    if !s.files.is_dir(to) { return bad(1, "cd: ${a.rest[0]}: Not a directory") }
+    s.cwd = move to
+    Out {}
+}
+
+priv fn Shell.ls(s: Shell, a: Args) -> Out {
+    let out = Out {}
+    let places: Vec<str> = if a.rest.is_empty() { ["."] } else { a.rest.clone() }
+    let long = a.flags.contains("l")
+    let single = long || a.flags.contains("1")
+    let singles: Vec<str> = []
+    for w in places {
+        let path = resolve(s.cwd, w)
+        if !s.files.exists(path) {
+            out.errors.push("ls: cannot access '${w}': No such file or directory\n")
+            out.code = 2
+        } else if !s.files.is_dir(path) {
+            singles.push(if long { s.row(path, w, a) } else { w.clone() })
+        }
+    }
+    if !singles.is_empty() { out.text.push("${std.text.join(singles, if single { "\n" } else { "  " })}\n") }
+    for w in places {
+        let path = resolve(s.cwd, w)
+        if !s.files.is_dir(path) { continue }
+        let names: Vec<str> = []
+        for n in s.files.names(path) {
+            if n.starts_with(".") && !a.flags.contains("a") { continue }
+            let whole = resolve(path, n)
+            names.push(if long { s.row(whole, n, a) } else if s.files.is_dir(whole) { "${n}/" } else { n.clone() })
+        }
+        if places.len() > 1 { out.text.push("${w}:\n") }
+        if !names.is_empty() { out.text.push("${std.text.join(names, if single { "\n" } else { "  " })}\n") }
+    }
+    out
+}
+
+priv fn Shell.row(s: Shell, path: str, name: str, a: Args) -> str {
+    let dir = s.files.is_dir(path)
+    let size = match s.files.node(path) { .Some(n) => if n.dir { 4096 } else { n.size }, .None => 0 }
+    let shown = if a.flags.contains("h") { human(size) } else { "${size}" }
+    let line = if dir { "drwxr-xr-x you " } else { "-rw-r--r-- you " }
+    line.push_pad_start(shown, 11, SPACE)
+    "${line} ${name}${if dir { "/" } else { "" }}"
+}
+
+// The text of the files, or the input when there are none.
+priv fn Shell.texts(s: Shell, program: str, rest: Vec<str>, input: str) -> Out {
+    if rest.is_empty() { return Out { text: input.clone() } }
+    let out = Out {}
+    for w in rest {
+        let path = resolve(s.cwd, w)
+        if s.files.is_dir(path) {
+            out.errors.push("${program}: ${w}: Is a directory\n")
+            out.code = 1
+        } else if s.files.node(path) is .Some(n) {
+            if n.size > n.text.len() {
+                out.errors.push("${program}: ${w}: this is not a text file\n")
+                out.code = 1
+            } else {
+                out.text.push(n.text)
+            }
+        } else {
+            out.errors.push("${program}: ${w}: No such file or directory\n")
+            out.code = 1
+        }
+    }
+    out
+}
+
+priv fn Shell.cat(s: Shell, a: Args, input: str) -> Out {
+    let out = s.texts("cat", a.rest, input)
+    if a.flags.contains("n") {
+        let n: u64 = 0
+        let text = ""
+        for l in out.text.lines() {
+            n += 1
+            text.push_pad_start("${n}", 6, SPACE)
+            text.push("  ${l}\n")
+        }
+        out.text = text
+    }
+    out
+}
+
+fn joined(lines: Vec<str>) -> str { if lines.is_empty() { "" } else { "${std.text.join(lines, "\n")}\n" } }
+
+priv fn Shell.part(s: Shell, a: Args, input: str, first: bool) -> Out {
+    let out = s.texts(if first { "head" } else { "tail" }, a.rest, input)
+    let lines = out.text.lines()
+    let n = std.num.min(a.number ?? 10, lines.len())
+    out.text = joined(if first { lines.slice(0, n) } else { lines.slice(lines.len() - n, lines.len()) })
+    out
+}
+
+priv fn Shell.wc(s: Shell, a: Args, input: str) -> Out {
+    let out = s.texts("wc", a.rest, input)
+    if out.code != 0 { return move out }
+    let counts = [out.text.lines().len(), out.text.split_whitespace().len(), out.text.len()]
+    let parts: Vec<str> = []
+    for i in 0..3u64 {
+        if a.flags.is_empty() || a.flags.contains(["l", "w", "c"][i]) { parts.push("${counts[i]}") }
+    }
+    if a.rest.len() == 1 { parts.push(a.rest[0].clone()) }
+    say(std.text.join(parts, " "))
+}
+
+// "6.1G" as a number of tenths of a byte, for `sort -h`.
+fn weight_of(line: str) -> u64 {
+    let n: u64 = 0
+    let point = false
+    let tenths = false
+    let scale: u64 = 1
+    for c in line.trim_start().chars() {
+        if c >= 48 && c <= 57 && !tenths {
+            let d: u32 = c
+            n = n * 10 + (d - 48).to_u64()
+            if point { tenths = true }
+            if n > 99_999_999 { break }
+        } else if c == 46 {
+            point = true
+        } else {
+            scale = if c == 75 { 1024 } else if c == 77 { 1048576 } else if c == 71 { 1073741824 } else { 1 }
+            break
+        }
+    }
+    (if tenths { n } else { n * 10 }) * scale
+}
+
+priv fn Shell.sort(s: Shell, a: Args, input: str) -> Out {
+    let out = s.texts("sort", a.rest, input)
+    let lines = out.text.lines()
+    if a.flags.contains("h") || a.flags.contains("n") {
+        lines.sort_by { x, y => weight_of(x).cmp(weight_of(y)) }
+    } else {
+        lines.sort()
+    }
+    if a.flags.contains("u") { lines.dedup() }
+    if a.flags.contains("r") { lines.reverse() }
+    out.text = joined(lines)
+    out
+}
+
+priv fn Shell.grep(s: Shell, a: Args, input: str) -> Out {
+    if a.rest.is_empty() { return bad(2, "Usage: grep [-inrvl] PATTERN [FILE]...") }
+    let small = a.flags.contains("i")
+    let want = if small { a.rest[0].lower() } else { a.rest[0].clone() }
+    let deep = a.flags.contains("r") || a.flags.contains("R")
+    let rest = a.rest.slice(1, a.rest.len())
+    if deep && rest.is_empty() { rest.push(".") }
+    let out = Out {}
+    let hits: u64 = 0
+    let files: Vec<str> = []
+    for w in rest {
+        let path = resolve(s.cwd, w)
+        if deep && s.files.is_dir(path) {
+            for p in s.files.below(path) { if !s.files.is_dir(p) { files.push(near(s.cwd, p)) } }
+        } else {
+            files.push(w.clone())
+        }
+    }
+    let sources: Vec<str> = if rest.is_empty() { [""] } else { files.clone() }
+    for f in sources {
+        let text = if rest.is_empty() { input.clone() } else {
+            let one = s.texts("grep", [f.clone()], "")
+            if !deep { out.errors.push(one.errors) }
+            one.text.clone()
+        }
+        let lines = text.lines()
+        for i in 0..lines.len() {
+            let l = if small { lines[i].lower() } else { lines[i].clone() }
+            if l.contains(want) == a.flags.contains("v") { continue }
+            hits += 1
+            if a.flags.contains("l") { out.text.push("${f}\n"); break }
+            if sources.len() > 1 || deep { out.text.push("${f}:") }
+            if a.flags.contains("n") { out.text.push("${i + 1}:") }
+            out.text.push("${lines[i]}\n")
+        }
+    }
+    out.code = if !out.errors.is_empty() { 2 } else if hits == 0 { 1 } else { 0 }
+    out
+}
+
+priv fn Shell.mkdir(mut s: Shell, a: Args) -> Out {
+    if a.rest.is_empty() { return bad(1, "mkdir: missing operand") }
+    for w in a.rest {
+        let path = resolve(s.cwd, w)
+        if s.files.exists(path) {
+            if a.flags.contains("p") { continue }
+            return bad(1, "mkdir: cannot create directory '${w}': File exists")
+        }
+        if !a.flags.contains("p") && !s.files.is_dir(parent(path)) { return bad(1, "mkdir: cannot create directory '${w}': No such file or directory") }
+        if s.free() < 4096 { return bad(1, "mkdir: cannot create directory '${w}': No space left on device") }
+        s.files.make_dir(path)
+    }
+    Out {}
+}
+
+priv fn Shell.touch(mut s: Shell, a: Args) -> Out {
+    if a.rest.is_empty() { return bad(1, "touch: missing file operand") }
+    for w in a.rest {
+        let path = resolve(s.cwd, w)
+        if s.files.exists(path) { continue }
+        if !s.files.is_dir(parent(path)) { return bad(1, "touch: cannot touch '${w}': No such file or directory") }
+        s.files.write(path, "")
+    }
+    Out {}
+}
+
+priv fn Shell.rm(mut s: Shell, a: Args) -> Out {
+    let deep = a.flags.contains("r") || a.flags.contains("R")
+    let force = a.flags.contains("f")
+    if a.rest.is_empty() && !force { return bad(1, "rm: missing operand") }
+    let out = Out {}
+    for w in a.rest {
+        let path = resolve(s.cwd, w)
+        let why = if path == "/" || s.cwd == path || s.cwd.starts_with("${path}/") {
+            "refusing to remove this folder"
+        } else if !s.files.exists(path) {
+            if force { "" } else { "No such file or directory" }
+        } else if s.files.is_dir(path) && !deep {
+            "Is a directory"
+        } else {
+            s.files.remove(path)
+            if a.flags.contains("v") { out.text.push("removed '${w}'\n") }
+            ""
+        }
+        if !why.is_empty() {
+            out.errors.push("rm: cannot remove '${w}': ${why}\n")
+            out.code = 1
+        }
+    }
+    out
+}
+
+priv fn Shell.transfer(mut s: Shell, name: str, a: Args) -> Out {
+    if a.rest.len() < 2 { return bad(1, "${name}: missing file operand") }
+    let last = a.rest[a.rest.len() - 1].clone()
+    let to = resolve(s.cwd, last)
+    if a.rest.len() > 2 && !s.files.is_dir(to) { return bad(1, "${name}: target '${last}' is not a directory") }
+    for w in a.rest.slice(0, a.rest.len() - 1) {
+        let from = resolve(s.cwd, w)
+        if !s.files.exists(from) { return bad(1, "${name}: cannot stat '${w}': No such file or directory") }
+        if name == "cp" && s.files.is_dir(from) && !a.flags.contains("r") && !a.flags.contains("R") && !a.flags.contains("a") {
+            return bad(1, "cp: -r not specified; omitting directory '${w}'")
+        }
+        let into = if s.files.is_dir(to) { resolve(to, base(from)) } else { to.clone() }
+        if !s.files.is_dir(parent(into)) { return bad(1, "${name}: cannot create '${last}': No such file or directory") }
+        if into == from || into.starts_with("${from}/") { return bad(1, "${name}: '${w}' and '${last}' are the same place") }
+        if name == "cp" && s.free() < s.files.weight(from) { return bad(1, "cp: error writing '${last}': No space left on device") }
+        s.files.duplicate(from, into)
+        if name == "mv" { s.files.remove(from) }
+    }
+    Out {}
+}
+
+priv fn Shell.df(s: Shell) -> Out {
+    let used = std.num.min(s.used(), DISK)
+    let percent = (used * 100 + DISK - 1) / DISK
+    let line = "/dev/sda1       ${human(DISK)}"
+    line.push_pad_start(human(used), 6, SPACE)
+    line.push_pad_start(human(s.free()), 6, SPACE)
+    line.push_pad_start("${percent}%", 5, SPACE)
+    Out { text: "Filesystem      Size  Used Avail Use% Mounted on\n${line} /\n" }
+}
+
+priv fn Shell.du(s: Shell, a: Args) -> Out {
+    let out = Out {}
+    let places: Vec<str> = if a.rest.is_empty() { ["."] } else { a.rest.clone() }
+    for w in places {
+        let path = resolve(s.cwd, w)
+        if !s.files.exists(path) {
+            out.errors.push("du: cannot access '${w}': No such file or directory\n")
+            out.code = 1
+            continue
+        }
+        let deep = if a.flags.contains("s") { 0 } else { a.number ?? 99 }
+        for p in s.files.below(path) {
+            let more = p[path.len()..p.len()].clone().count("/")
+            if more > deep || (!s.files.is_dir(p) && !a.flags.contains("a")) { continue }
+            out.text.push(s.weigh(p, "${w}${p[path.len()..p.len()]}", a))
+        }
+        out.text.push(s.weigh(path, w, a))
+    }
+    out
+}
+
+priv fn Shell.weigh(s: Shell, path: str, name: str, a: Args) -> str {
+    let n = s.files.weight(path)
+    "${if a.flags.contains("h") { human(n) } else { "${n / 1024}" }}\t${name}\n"
+}
+
+priv fn Shell.find(s: Shell, args: Vec<str>) -> Out {
+    let out = Out {}
+    let start = "."
+    let i: u64 = 1
+    if args.len() > 1 && !args[1].starts_with("-") {
+        start = args[1].clone()
+        i = 2
+    }
+    let name = "*"
+    let kind = ""
+    let least: u64 = 0
+    while i < args.len() {
+        let value = if i + 1 < args.len() { args[i + 1].clone() } else { "" }
+        match args[i] {
+            "-name" => name = move value
+            "-iname" => name = move value
+            "-type" => kind = move value
+            "-size" => least = weight_of(value.replace("+", "")) / 10
+            "-maxdepth" => {}
+            "2>/dev/null" => {}
+            other => return bad(1, "find: unknown predicate '${other}'")
+        }
+        i += 2
+    }
+    let path = resolve(s.cwd, start)
+    if !s.files.exists(path) { return bad(1, "find: '${start}': No such file or directory") }
+    let all = s.files.below(path)
+    for p in all {
+        let dir = s.files.is_dir(p)
+        if !matches(name, base(p)) || (kind == "f" && dir) || (kind == "d" && !dir) { continue }
+        let size = match s.files.node(p) { .Some(n) => n.size, .None => 0 }
+        if least > 0 && size <= least { continue }
+        out.text.push("${start}${p[path.len()..p.len()]}\n")
+    }
+    out
+}
+
+const REPORT: str = "import csv, sys\n\nname = sys.argv[1] if len(sys.argv) > 1 else \"sales.csv\"\nwith open(name) as f:\n    rows = list(csv.DictReader(f))\nprint(\"Orders:\", len(rows))\nprint(\"Total: \", sum(int(r[\"amount\"]) for r in rows))\n"
+
+priv fn Shell.python(s: Shell, args: Vec<str>) -> Out {
+    if args.len() < 2 { return bad(1, "python: this demo runs only report.py") }
+    let path = resolve(s.cwd, args[1])
+    let .Some(code) = s.files.read(path) else {
+        return bad(2, "python: can't open file '${path}': [Errno 2] No such file or directory")
+    }
+    if code != REPORT { return bad(1, "python: this demo runs only report.py") }
+    let name = if args.len() > 2 { args[2].clone() } else { "sales.csv" }
+    let .Some(table) = s.files.read(resolve(s.cwd, name)) else {
+        return bad(1, "Traceback (most recent call last):\n  File \"${path}\", line 4, in <module>\n    with open(name) as f:\n         ~~~~^^^^^^\nFileNotFoundError: [Errno 2] No such file or directory: '${name}'")
+    }
+    let orders: u64 = 0
+    let total: i64 = 0
+    for l in table.lines() {
+        let cells = l.split(",")
+        let n = std.num.parse_i64(cells[cells.len() - 1]) catch { _ => continue }
+        orders += 1
+        total += n
+    }
+    say("Orders: ${orders}\nTotal:  ${total}")
+}
+
+priv fn Shell.git(mut s: Shell, args: Vec<str>) -> Out {
+    let what = if args.len() > 1 { args[1].clone() } else { "" }
+    let inside = s.cwd == "${HOME}/shop" || s.cwd.starts_with("${HOME}/shop/")
+    if !(inside && s.scene is .Push) { return bad(128, "fatal: not a git repository (or any of the parent directories): .git") }
+    let rest = args.slice(std.num.min(2, args.len()), args.len())
+    let ours = "9c1f0ab Round the totals"
+    let theirs = "4e77d21 Add the March orders"
+    match what {
+        "status" => {
+            let place = if s.behind > 0 {
+                "Your branch and 'origin/main' have diverged,\nand have 1 and 1 different commits each, respectively."
+            } else if s.ahead > 0 {
+                "Your branch is ahead of 'origin/main' by ${s.ahead} commit${if s.ahead > 1 { "s" } else { "" }}."
+            } else { "Your branch is up to date with 'origin/main'." }
+            say("On branch main\n${place}\n\nnothing to commit, working tree clean")
+        }
+        "branch" => say("* main")
+        "remote" => say("origin")
+        "fetch" => Out {}
+        "log" => say(if s.behind > 0 { "${ours}\n1b20c3e First version" } else { "${ours}\n${theirs}\n1b20c3e First version" })
+        "pull" => {
+            if s.behind == 0 { return say("Already up to date.") }
+            let rebase = rest.contains("--rebase") || rest.contains("-r")
+            if !rebase && !rest.contains("--no-rebase") {
+                return bad(128, "hint: You have divergent branches and need to specify how to reconcile them.\nhint:   git pull --no-rebase  # merge\nhint:   git pull --rebase     # rebase\nfatal: Need to specify how to reconcile divergent branches.")
+            }
+            s.behind = 0
+            if !rebase { s.ahead = 2 }
+            say(if rebase { "From github.com:you/shop\n   1b20c3e..4e77d21  main       -> origin/main\nSuccessfully rebased and updated refs/heads/main." } else { "From github.com:you/shop\n   1b20c3e..4e77d21  main       -> origin/main\nMerge made by the 'ort' strategy.\n data/sales.csv | 1 +\n 1 file changed, 1 insertion(+)" })
+        }
+        "push" => {
+            if s.ahead == 0 { return Out { errors: "Everything up-to-date\n" } }
+            let force = rest.contains("--force") || rest.contains("-f") || rest.contains("--force-with-lease")
+            if s.behind > 0 && !force {
+                return bad(1, "To github.com:you/shop.git\n ! [rejected]        main -> main (fetch first)\nerror: failed to push some refs to 'github.com:you/shop.git'")
+            }
+            let line = if s.behind > 0 { " + 4e77d21...9c1f0ab main -> main (forced update)" } else { "   4e77d21..9c1f0ab  main -> main" }
+            s.ahead = 0
+            s.behind = 0
+            Out { errors: "To github.com:you/shop.git\n${line}\n" }
+        }
+        "" => bad(1, "usage: git <command>. This demo knows: status log branch pull push")
+        _ => bad(1, "git: this demo knows only status, log, branch, pull and push")
+    }
+}
+
+pub fn Shell.open(scene: Scene) -> Shell {
+    let f = Files {}
+    let shop = "${HOME}/shop"
+    f.make_dir("${shop}/data")
+    f.write("${shop}/README.md", "# Shop\n\nRun `python report.py` to see the total of all orders.\n")
+    f.write("${shop}/report.py", REPORT)
+    f.write("${shop}/data/sales.csv", "date,item,amount\n2026-03-02,lamp,40\n2026-03-05,desk,310\n2026-03-09,chair,125\n")
+    f.write("${HOME}/notes.txt", "Clean the disk before the backup on Friday.\n")
+    let cwd = shop.clone()
+    let base: u64 = 23_000_000_000
+    if scene is .Disk {
+        f.make_dir("${HOME}/downloads")
+        f.make_dir("${HOME}/videos")
+        f.write_big("${HOME}/downloads/ubuntu-26.04-desktop.iso", 6_500_000_000)
+        f.write_big("${HOME}/downloads/invoice.pdf", 121_000)
+        f.write_big("${HOME}/videos/lisbon.mp4", 3_435_973_836)
+        f.write_big("${shop}/debug.log", 17_394_617_548)
+        cwd = HOME.clone()
+        base = DISK - f.weight("/") - 2000
+    }
+    Shell { cwd, files: f, scene, base }
+}
+
+pub fn Shell.is_full(s: Shell) -> bool { s.free() < 4096 }

@@ -1,0 +1,98 @@
+[
+ {
+  "name": "MISSING",
+  "scene": "script",
+  "question": "why",
+  "context": "$ python report.py\nTraceback (most recent call last):\n  File \"/home/you/shop/report.py\", line 4, in <module>\n    with open(name) as f:\n         ~~~~^^^^^^\nFileNotFoundError: [Errno 2] No such file or directory: 'sales.csv'\n[exit code 1]\n\n",
+  "answer": "`report.py` tries to open the file `sales.csv`, but no such file exists in `/home/you/shop`. Either it was never created or lives elsewhere.\n\nFind where the file actually is (if it exists somewhere):\n$ find / -name sales.csv 2>/dev/null",
+  "offer": "find / -name sales.csv 2>/dev/null"
+ },
+ {
+  "name": "MISSING_FIX",
+  "scene": "script",
+  "question": "how do i fix it",
+  "context": "$ python report.py\nTraceback (most recent call last):\n  File \"/home/you/shop/report.py\", line 4, in <module>\n    with open(name) as f:\n         ~~~~^^^^^^\nFileNotFoundError: [Errno 2] No such file or directory: 'sales.csv'\n[exit code 1]\n\n",
+  "answer": "The script looks for `sales.csv` but can't find it. Check where it actually is.\n\n`find / -name sales.csv 2>/dev/null`\n\n$ find / -name sales.csv 2>/dev/null",
+  "offer": "find / -name sales.csv 2>/dev/null"
+ },
+ {
+  "name": "FOUND",
+  "scene": "script",
+  "question": "how do i fix it",
+  "context": "$ python report.py\nTraceback (most recent call last):\n  File \"/home/you/shop/report.py\", line 4, in <module>\n    with open(name) as f:\n         ~~~~^^^^^^\nFileNotFoundError: [Errno 2] No such file or directory: 'sales.csv'\n[exit code 1]\n\n$ a 'why'\nornith-1.5-9b: `report.py` tries to open the file `sales.csv`, but no such file exists in `/home/you/shop`. Either it was never created or lives elsewhere.\n\nFind where the file actually is (if it exists somewhere):\n$ find / -name sales.csv 2>/dev/null\n[exit code 0]\n\n$ find / -name sales.csv 2>/dev/null\n/home/you/shop/data/sales.csv\n[exit code 0]\n\n",
+  "answer": "`report.py` looks for `sales.csv` in the current folder but it actually lives in `data/`. Either move it to the working folder or open the script from within `data/`.\n\nRun:\n$ cd data && python ../report.py",
+  "offer": "cd data && python ../report.py"
+ },
+ {
+  "name": "REPORT_OK",
+  "scene": "script",
+  "question": "",
+  "context": "$ python report.py\nTraceback (most recent call last):\n  File \"/home/you/shop/report.py\", line 4, in <module>\n    with open(name) as f:\n         ~~~~^^^^^^\nFileNotFoundError: [Errno 2] No such file or directory: 'sales.csv'\n[exit code 1]\n\n$ a 'why'\nornith-1.5-9b: `report.py` tries to open the file `sales.csv`, but no such file exists in `/home/you/shop`. Either it was never created or lives elsewhere.\n\nFind where the file actually is (if it exists somewhere):\n$ find / -name sales.csv 2>/dev/null\n[exit code 0]\n\n$ find / -name sales.csv 2>/dev/null\n/home/you/shop/data/sales.csv\n[exit code 0]\n\n$ a 'how do i fix it'\nornith-1.5-9b: `report.py` looks for `sales.csv` in the current folder but it actually lives in `data/`. Either move it to the working folder or open the script from within `data/`.\n\nRun:\n$ cd data && python ../report.py\n[exit code 0]\n\n$ cd data && python ../report.py\nOrders: 3\nTotal:  475\n[exit code 0]\n\n",
+  "answer": "The last command ran the report from inside `data/`, using `../report.py` to reach the script in the parent folder. That resolved the earlier `FileNotFoundError` because `sales.csv` is in the current folder, so the script opened it successfully and printed the results: 3 orders totaling 475.",
+  "offer": ""
+ },
+ {
+  "name": "FULL",
+  "scene": "disk",
+  "question": "what uses the most space",
+  "context": "$ df -h\nFilesystem      Size  Used Avail Use% Mounted on\n/dev/sda1       50G   50G  2.0K 100% /\n[exit code 0]\n\n",
+  "answer": "The root filesystem (/) is 100% full (50G used, only 2.0K free). To find what uses the most space, run this:\n\n$ du -ah / | sort -rh | head -20",
+  "offer": "du -ah / | sort -rh | head -20"
+ },
+ {
+  "name": "NO_SPACE",
+  "scene": "disk",
+  "question": "why",
+  "context": "$ df -h\nFilesystem      Size  Used Avail Use% Mounted on\n/dev/sda1       50G   50G  2.0K 100% /\n[exit code 0]\n\n$ echo hello > new.txt\nsh: write error: No space left on device\n[exit code 1]\n\n",
+  "answer": "The root filesystem /dev/sda1 (50G) is 100% full, with only 2.0K free space, so the shell cannot write to it. That's why creating new.txt failed with \"No space left on device.\" Find the space hogs with: $ du -sh /* 2>/dev/null | sort -rh | head -20",
+  "offer": ""
+ },
+ {
+  "name": "BIG_FILES",
+  "scene": "disk",
+  "question": "what can i delete",
+  "context": "$ df -h\nFilesystem      Size  Used Avail Use% Mounted on\n/dev/sda1       50G   50G  2.0K 100% /\n[exit code 0]\n\n$ a 'what uses the most space'\nornith-1.5-9b: The root filesystem (/) is 100% full (50G used, only 2.0K free). To find what uses the most space, run this:\n\n$ du -ah / | sort -rh | head -20\n[exit code 0]\n\n$ du -ah / | sort -rh | head -20\n26G\t/\n26G\t/home/you\n26G\t/home\n17G\t/home/you/shop/debug.log\n17G\t/home/you/shop\n6.1G\t/home/you/downloads/ubuntu-26.04-desktop.iso\n6.1G\t/home/you/downloads\n3.3G\t/home/you/videos/lisbon.mp4\n3.3G\t/home/you/videos\n120K\t/home/you/downloads/invoice.pdf\n8.0K\t/home/you/shop/data\n4.0K\t/home/you/shop/report.py\n4.0K\t/home/you/shop/data/sales.csv\n4.0K\t/home/you/shop/README.md\n4.0K\t/home/you/notes.txt\n[exit code 0]\n\n",
+  "answer": "The debug log is the biggest offender at 17G. You can safely delete /home/you/shop/debug.log if it's not needed. The 26.04 ISO (6.1G) is removable too if you no longer need it. The lisbon.mp4 video (3.3G) is another candidate.\n\n$ rm -v /home/you/shop/debug.log",
+  "offer": "rm -v /home/you/shop/debug.log"
+ },
+ {
+  "name": "FREED",
+  "scene": "disk",
+  "question": "",
+  "context": "$ df -h\nFilesystem      Size  Used Avail Use% Mounted on\n/dev/sda1       50G   50G  2.0K 100% /\n[exit code 0]\n\n$ a 'what uses the most space'\nornith-1.5-9b: The root filesystem (/) is 100% full (50G used, only 2.0K free). To find what uses the most space, run this:\n\n$ du -ah / | sort -rh | head -20\n[exit code 0]\n\n$ du -ah / | sort -rh | head -20\n26G\t/\n26G\t/home/you\n26G\t/home\n17G\t/home/you/shop/debug.log\n17G\t/home/you/shop\n6.1G\t/home/you/downloads/ubuntu-26.04-desktop.iso\n6.1G\t/home/you/downloads\n3.3G\t/home/you/videos/lisbon.mp4\n3.3G\t/home/you/videos\n120K\t/home/you/downloads/invoice.pdf\n8.0K\t/home/you/shop/data\n4.0K\t/home/you/shop/report.py\n4.0K\t/home/you/shop/data/sales.csv\n4.0K\t/home/you/shop/README.md\n4.0K\t/home/you/notes.txt\n[exit code 0]\n\n$ a 'what can i delete'\nornith-1.5-9b: The debug log is the biggest offender at 17G. You can safely delete /home/you/shop/debug.log if it's not needed. The 26.04 ISO (6.1G) is removable too if you no longer need it. The lisbon.mp4 video (3.3G) is another candidate.\n\n$ rm -v /home/you/shop/debug.log\n[exit code 0]\n\n$ rm -v /home/you/shop/debug.log\nremoved '/home/you/shop/debug.log'\n[exit code 0]\n\n$ df -h\nFilesystem      Size  Used Avail Use% Mounted on\n/dev/sda1       50G   34G   17G  68% /\n[exit code 0]\n\n",
+  "answer": "The last command was `df -h`, a read-only disk check. It succeeded: root `/` went from 100% full (2.0K free) to 68% used with 17G free, because the 17G debug log was removed earlier. Nothing failed.",
+  "offer": ""
+ },
+ {
+  "name": "REJECTED",
+  "scene": "push",
+  "question": "",
+  "context": "$ git push\nTo github.com:you/shop.git\n ! [rejected]        main -> main (fetch first)\nerror: failed to push some refs to 'github.com:you/shop.git'\n[exit code 1]\n\n",
+  "answer": "Your local `main` branch differs from the remote `main`, so Git rejected the push to avoid overwriting remote commits you may not have. Run this to fetch the remote state:\n\n$ git pull --rebase origin main",
+  "offer": "git pull --rebase origin main"
+ },
+ {
+  "name": "DIVERGED",
+  "scene": "push",
+  "question": "",
+  "context": "$ git push\nTo github.com:you/shop.git\n ! [rejected]        main -> main (fetch first)\nerror: failed to push some refs to 'github.com:you/shop.git'\n[exit code 1]\n\n$ git pull\nhint: You have divergent branches and need to specify how to reconcile them.\nhint:   git pull --no-rebase  # merge\nhint:   git pull --rebase     # rebase\nfatal: Need to specify how to reconcile divergent branches.\n[exit code 128]\n\n",
+  "answer": "Your local `main` and the remote diverged, so `git push` was rejected (\"fetch first\"). `git pull` stopped because it doesn't know whether to merge or rebase. Pick one, e.g.:\n\n$ git pull --rebase",
+  "offer": "git pull --rebase"
+ },
+ {
+  "name": "REBASED",
+  "scene": "push",
+  "question": "what now",
+  "context": "$ git push\nTo github.com:you/shop.git\n ! [rejected]        main -> main (fetch first)\nerror: failed to push some refs to 'github.com:you/shop.git'\n[exit code 1]\n\n$ a\nornith-1.5-9b: Your local `main` branch differs from the remote `main`, so Git rejected the push to avoid overwriting remote commits you may not have. Run this to fetch the remote state:\n\n$ git pull --rebase origin main\n[exit code 0]\n\n$ git pull --rebase origin main\nFrom github.com:you/shop\n   1b20c3e..4e77d21  main       -> origin/main\nSuccessfully rebased and updated refs/heads/main.\n[exit code 0]\n\n",
+  "answer": "Rebased your local branch onto the remote history, resolving the divergence. Now push your local `main` to the remote.\n\n$ git push",
+  "offer": "git push"
+ },
+ {
+  "name": "PUSHED",
+  "scene": "push",
+  "question": "",
+  "context": "$ git push\nTo github.com:you/shop.git\n ! [rejected]        main -> main (fetch first)\nerror: failed to push some refs to 'github.com:you/shop.git'\n[exit code 1]\n\n$ a\nornith-1.5-9b: Your local `main` branch differs from the remote `main`, so Git rejected the push to avoid overwriting remote commits you may not have. Run this to fetch the remote state:\n\n$ git pull --rebase origin main\n[exit code 0]\n\n$ git pull --rebase origin main\nFrom github.com:you/shop\n   1b20c3e..4e77d21  main       -> origin/main\nSuccessfully rebased and updated refs/heads/main.\n[exit code 0]\n\n$ a 'what now'\nornith-1.5-9b: Rebased your local branch onto the remote history, resolving the divergence. Now push your local `main` to the remote.\n\n$ git push\n[exit code 0]\n\n$ git push\nTo github.com:you/shop.git\n   4e77d21..9c1f0ab  main -> main\n[exit code 0]\n\n",
+  "answer": "The last `git push` succeeded—it advanced `main` from `4e77d21` to `9c1f0ab` on GitHub. The earlier failure was fixed by rebasing local commits onto the remote's `main`, so the force was no longer needed.",
+  "offer": ""
+ }
+]

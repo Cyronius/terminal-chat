@@ -1,0 +1,64 @@
+// The same cases as the tests in src/suggest.rs, src/check.rs and src/limit.rs, 2026-12-30.
+namespace app
+
+// Traces: ASK-SUGGEST
+test "finds one command that the shell can read" {
+    provide { std.sys.Host, syntax.Parser } {
+        let same: Vec<(str, str)> = [
+            ("The branch is new.\n$$ git push -u origin x", "git push -u origin x"),
+            ("Use this:\n```bash\nls -la | wc -l\n```\nIt counts.", "ls -la | wc -l"),
+            ("git status --short", "git status --short"),
+            ("$$ cd sub && ls", "cd sub && ls"),
+            ("`$$ ls`", "ls"),
+            ("$$ sort < a.txt > b.txt", "sort < a.txt > b.txt"),
+        ]
+        for x in same { assert suggested(x.0, .Bash) == .Some(x.1.clone()) }
+        assert suggested("Get-ChildItem -Recurse | Sort-Object Length", .PowerShell) == .Some("Get-ChildItem -Recurse | Sort-Object Length")
+        assert suggested("x\nPS> Get-Item 'a b'", .PowerShell) == .Some("Get-Item 'a b'")
+        for a in ["no command", "Nothing uses it", "Use `ls` or `pwd` here", "`ls`\n`pwd`", "git shows this after a checkout.", "$$ git checkout <branch>", "$$ ls\x1b[2K", "$$ ", "costs $$ 5 now", "It is a caf\u{e9}", "\u{e9}", ""] {
+            assert suggested(a, .Bash).is_none()
+        }
+    }
+}
+
+const DU: str = "Usage: du [OPTION]... [FILE]...\n  -0, --null            end each output line with NUL\n  -a, --all             write counts for all files\n  -B, --block-size=SIZE  scale sizes by SIZE; e.g.,\n  -d, --max-depth=N     print the total\n  -h, --human-readable  print sizes\n  -s, --summarize       display only a total\n"
+
+// Traces: ASK-CHECK
+test "options come from the help text" {
+    let du = Help.new(DU)
+    for good in ["-a", "-sh", "-hd1", "-d", "--max-depth=1", "--max", "-BM", "--null", "--help", "--no-all"] { assert du.has(good, false) }
+    for bad in ["-path", "-sx", "--depth", "-x", "--sort=size"] { assert !du.has(bad, false) }
+    assert du.lines.starts_with("-0, --null")
+    let find = Help.new("  -name PATTERN -newer FILE\n  -delete -print0 -d  -type [bcd]")
+    assert find.has("-delete", true) && find.has("-type", true) && !find.has("-deletes", true) && !find.has("-dx", true)
+    assert Help.new("no list, only -x").has("--anything", false)
+}
+
+// Traces: ASK-CHECK
+test "man and html become plain text" {
+    assert plain_help("\x1b[1m-\x08-a\x08a\x1b[0m, \u{2010}b") == "-a, -b"
+    assert without_tags("<dt><code>--[no-]max</code>=<em>&lt;n&gt;</em></dt>") == "--[no-]max=<n>"
+}
+
+// Traces: ASK-CHECK
+test "powershell names can be short" {
+    let all = read_cmdlets("get-x\t+Get-X\tRecurse,s Filter Force ReadOnly,~ Hidden,~ Verbose,vb Line,@Text Word,@Text Sum,@Number\r\nget-nettcp\t?\tGet-NetTCPConnection\r\ngit\t-\t\r\nnoise\r\n")
+    assert all.len() == 3
+    assert all[1].1 == Cmdlet.Unknown("Get-NetTCPConnection") && all[2].1 == Cmdlet.Other
+    if all[0].1 is .Known(_, p) {
+        for a in ["-Recurse", "-r", "-hid", "-S", "-force", "-Force:$$false"] { assert parameter(p, a).is_some() }
+        for a in ["-F", "-la", "-Recursive"] { assert parameter(p, a).is_none() }
+        assert parameters("get-x", "Get-X", p, ["-Line", "-w", "-Force"]).is_none()
+        assert parameters("get-x", "Get-X", p, ["-Line", "-Sum"]).is_some()
+    } else { assert false }
+}
+
+// Traces: ASK-CHECK-FORMAT
+test "a format shares the start of the names and refuses the wrong word" {
+    assert pattern(one_of(["ls", "lsof", "less", "du"])) == "(?:du|l(?:ess|s(?:of)?))"
+    let rules: Vec<str> = []
+    assert grammar(one_of(["ls", "lsof"]), mut rules) == "\"ls\" (\"of\")?"
+    assert escaped("a-\u{e9}") == "a\\x2D\\xE9"
+    assert joined("{\"command\": \"ls -la\", \"then\": [\"| wc -l\"]}") == .Some("ls -la | wc -l")
+    assert joined("{\"command\": \"ls").is_none()
+}

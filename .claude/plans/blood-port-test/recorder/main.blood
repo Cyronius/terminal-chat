@@ -1,0 +1,69 @@
+namespace rec
+
+extern service Con {
+    fn std_handle(which: u32) -> u64 = "GetStdHandle";
+    fn get_mode(h: u64, mut mode: u32) -> i32 = "GetConsoleMode";
+    fn set_mode(h: u64, mode: u32) -> i32 = "SetConsoleMode";
+    fn set_page(page: u32) -> i32 = "SetConsoleOutputCP";
+}
+
+priv fn mode_of(h: u64) -> u32 needs { Con } {
+    let m: u32 = 0
+    let _ = Con.get_mode(h, mut m)
+    m
+}
+
+priv fn keys(ch: std.sync.Channel<Vec<u8>>) needs { std.sys.Stdio } {
+    while true {
+        let buf = std.bytes.Bytes.new()
+        let n: u64 = try { std.sys.Stdio.read_in(mut buf)? } catch { std.sys.IoError { .. } => 0u64 }
+        if n == 0 { return () }
+        let _ = ch.try_send(std.bytes.Bytes.into_vec(move buf))
+    }
+}
+
+priv fn relay(mut p: pty.Pty, mut t: vt.Terminal, ch: std.sync.Channel<Vec<u8>>) needs { pty.PtySys, std.os.Libc, std.sys.Stdio } fails { std.sys.IoError } {
+    while !pty.Pty.is_eof(p) {
+        match ch.try_recv() {
+            .Ok(b) => { pty.Pty.write_all(mut p, b.view_of())? }
+            .Err(_) => {}
+        }
+        let buf = std.bytes.Bytes.new()
+        let n: u64 = try { pty.Pty.read_within(mut p, mut buf, std.time.millis(1))? } catch { std.sys.IoError { .. } => 0u64 }
+        if n > 0 {
+            std.sys.Stdio.write_out(buf.view_of())?
+            t.feed(buf.view_of())
+        }
+    }
+}
+
+/// A recorder that only copies: keys to a shell in a hidden terminal, and its output back. 2026-12-30
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, Con, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        let shell: str = args[1].clone()
+        let i = Con.std_handle(0xFFFF_FFF6u32)
+        let o = Con.std_handle(0xFFFF_FFF5u32)
+        let (im, om) = (mode_of(i), mode_of(o))
+        let _ = Con.set_page(65001)
+        let _ = Con.set_mode(i, 0x0200)
+        let _ = Con.set_mode(o, om | 0x000D)
+        let options: pty.SpawnOptions = pty.SpawnOptions.new(pty.WinSize.new(40, 120))
+        let p: pty.Pty = pty.Pty.spawn(shell, [], options)?
+        let t = vt.Terminal.new(40u64, 120u64)
+        let ch = std.sync.Channel.new<Vec<u8>>(0)
+        let code: u8 = 0
+        scope {
+            let reader = fork { keys(ch) }
+            let _ = try relay(mut p, mut t, ch)
+            let s: pty.ExitStatus = pty.Pty.close(move p)
+            let _ = Con.set_mode(i, im)
+            let _ = Con.set_mode(o, om)
+            code = (s.code() ?? 1u32).to_u8()
+            std.sys.Process.exit(code)
+            std.tasks.Task.cancel(move reader)
+        }
+        std.sync.Channel.release(move ch)
+        code
+    }
+}

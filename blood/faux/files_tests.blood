@@ -1,0 +1,19 @@
+namespace faux
+
+// Traces: ASK-DEMO
+test "paths, patterns and sizes" {
+    assert resolve("/home/you", "../x/./y") == "/home/x/y" && resolve("/a", "/b") == "/b" && resolve("/a", "../..") == "/"
+    assert matches("*.csv", "sales.csv") && matches("s?les*", "sales.csv") && !matches("*.csv", "sales.cs") && matches("é?", "éü") && matches("*", "")
+    assert human(4096) == "4.0K" && human(15032385536) == "14G" && human(200) == "200" && human(6500000000) == "6.1G"
+}
+
+// Traces: ASK-DEMO
+test "files can be copied and removed" {
+    let f = Files {}
+    f.make_dir("/home/you/data")
+    f.write("/home/you/data/a", "hello")
+    f.duplicate("/home/you/data", "/home/you/new")
+    assert f.read("/home/you/new/a") == .Some("hello")
+    f.remove("/home/you/data")
+    assert std.text.join(f.names("/home/you"), " ") == "new" && f.weight("/home/you/new") == 8192
+}

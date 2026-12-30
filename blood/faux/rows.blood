@@ -1,0 +1,90 @@
+// Cuts the lines of a session into rows of the terminal, 2026-12-28.
+namespace faux
+
+pub struct Row {
+    pub kind: Kind
+    pub text: str
+    // How many letters of the start have the color of the prompt or of the model's name.
+    pub head: u64 = 0
+}
+
+// Cuts at spaces for prose, and at the edge for output, as terminals do.
+pub fn wrap(text: str, columns: u64, at_spaces: bool) -> Vec<str> {
+    let columns = std.num.max(columns, 8)
+    let rows: Vec<str> = []
+    let row = ""
+    let used = 0u64
+    let last_space = 0u64
+    for c in text.chars() {
+        if used >= columns {
+            if at_spaces && c != 32 && last_space > 0 {
+                let rest = row[last_space..row.len()].clone()
+                rows.push(row[0..last_space].trim_end())
+                used = rest.char_count()
+                row = move rest
+            } else {
+                rows.push(row.trim_end())
+                row = ""
+                used = 0
+            }
+            last_space = 0
+            if c == 32 && at_spaces { continue }
+        }
+        row.push_scalar(c)
+        used += 1
+        if c == 32 { last_space = row.len() }
+    }
+    rows.push(move row)
+    rows
+}
+
+// All rows. `letters` limits the newest answer, so that it can appear step by step.
+pub fn Session.rows(s: Session, columns: u64, letters: u64) -> Vec<Row> {
+    let start = s.newest()
+    let left = letters
+    let out: Vec<Row> = []
+    for i in 0..s.lines.len() {
+        let kind = s.lines[i].kind
+        let text = s.lines[i].text.clone()
+        if i >= start && kind is .Answer | .Note {
+            if left == 0 { break }
+            let n = text.char_count()
+            if n > left { text = cut(text, left) }
+            left = if n >= left { 0 } else { left - n }
+        }
+        let head = if kind == .Prompt {
+            (text.find("$$ ") catch { _ => 0u64 }) + 2
+        } else if kind == .Answer && text.starts_with(NAME) { std.num.min(NAME.len() + 1, text.len()) } else { 0u64 }
+        let parts = wrap(text, columns, kind is .Answer | .Note)
+        for j in 0..parts.len() { out.push(Row { kind, text: parts[j].clone(), head: if j == 0 { std.num.min(head, parts[j].len()) } else { 0u64 } }) }
+    }
+    out
+}
+
+// The number of letters in the newest answer.
+pub fn Session.letters(s: Session) -> u64 {
+    let n = 0u64
+    for i in s.newest()..s.lines.len() {
+        if s.lines[i].kind is .Answer | .Note { n += std.num.max(s.lines[i].text.char_count(), 1) }
+    }
+    n
+}
+
+priv fn Session.newest(s: Session) -> u64 {
+    for back in 0..s.lines.len() {
+        let i = s.lines.len() - 1 - back
+        if s.lines[i].kind == .Prompt { return i }
+    }
+    0
+}
+
+fn cut(text: str, letters: u64) -> str {
+    let out = ""
+    let n = 0u64
+    for c in text.chars() {
+        if n >= letters { break }
+        out.push_scalar(c)
+        n += 1
+    }
+    out
+}

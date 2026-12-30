@@ -1,0 +1,123 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>a: ask your terminal what just happened</title>
+<meta name="description" content="a is an AI assistant inside your normal terminal. It sees the commands and the output, so a short question is enough. Local models first.">
+<meta name="theme-color" content="#080b0f">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%23080b0f'/%3E%3Ctext x='16' y='24' font-family='monospace' font-weight='700' font-size='26' text-anchor='middle' fill='%23e8605b'%3Ea%3C/text%3E%3C/svg%3E">
+<link rel="stylesheet" href="page.css">
+</head>
+<body>
+<a class="skip" href="#manual">Skip the demo</a>
+
+<header class="top">
+  <span>A(1)</span>
+  <nav aria-label="Main"><a href="#install">Install</a> <a href="https://github.com/Cyronius/terminal-chat">Source</a></nav>
+</header>
+
+<main>
+<section class="hero">
+  <h1>It broke? Type&nbsp;<b>a</b>.</h1>
+  <p>An AI assistant inside your normal terminal. It sees the commands and the output in the window, so a short question is enough. A local model can do it, and then nothing leaves your computer.</p>
+</section>
+
+<section class="demo" aria-labelledby="demo-title">
+  <h2 id="demo-title" class="hidden">Try it</h2>
+  <div class="terminal">
+    <div id="surface" role="group" aria-label="Demo terminal. Type a command and press Enter.">
+      <canvas id="back"></canvas><canvas id="labels"></canvas><div id="access"></div>
+    </div>
+    <pre id="story" tabindex="0" aria-label="Example of a session"><i>~/shop $</i> git push
+To github.com:you/shop.git
+ ! [rejected]        main -> main (fetch first)
+error: failed to push some refs to 'github.com:you/shop.git'
+<i>~/shop $</i> a
+<b>ornith-1.5-9b:</b> Your local `main` branch differs from the remote `main`, so Git rejected the push to avoid overwriting remote commits you may not have. Run this to fetch the remote state:
+
+<u>$ git pull --rebase origin main</u>
+<i>~/shop $</i> </pre>
+    <p id="error" role="alert" hidden></p>
+  </div>
+  <div class="sees">
+    <h3>What <b>a</b> sees</h3>
+    <pre id="known" tabindex="0" aria-label="What a sees" aria-live="polite"></pre>
+    <p id="empty">Nothing yet. Each command and its output come here. <code>clear</code> empties it.</p>
+  </div>
+  <p class="truth">The answers are recorded. The real <code>a</code> and the model Ornith 1.5 9B gave them in these three stories. The small Unix runs in your browser, and you can type other commands in it too.</p>
+</section>
+
+<article id="manual" class="manual">
+  <section>
+    <h2>Name</h2>
+    <div><p><b>a</b>: ask about what just happened in this terminal</p></div>
+  </section>
+  <section>
+    <h2>Synopsis</h2>
+    <div><pre><b>a</b> [<i>question</i>]
+<b>a</b> @<i>name</i> [<i>question</i>]
+<b>a</b> --agent <i>task</i>
+<b>clear</b></pre></div>
+  </section>
+  <section>
+    <h2>Description</h2>
+    <div>
+      <p>Your shell, your terminal and your prompt stay the same. <b>a</b> runs your shell inside it and remembers what appears in the window.</p>
+      <dl>
+        <dt><b>a</b> why</dt>
+        <dd>Answers from the commands, the output and the earlier answers. You never copy an error into a chat.</dd>
+        <dt><b>a</b></dt>
+        <dd>Without a question, it explains the last command.</dd>
+        <dt>Tab</dt>
+        <dd>When an answer has a command, Tab puts it on your prompt. You read it, change it, and press Enter. A question never runs anything.</dd>
+        <dt><b>clear</b></dt>
+        <dd>Clears the window, and <b>a</b> forgets the conversation. In PowerShell, <b>cls</b> does the same.</dd>
+        <dt>Alt+A</dt>
+        <dd>Opens the question line inside other programs, such as python or vim.</dd>
+        <dt><b>a</b> --agent</dt>
+        <dd>An agent that can edit files and run commands. It asks before each step.</dd>
+      </dl>
+    </div>
+  </section>
+  <section>
+    <h2>Models</h2>
+    <div><p>The first question opens a setup screen. It finds the models and agents that you already have, and it can download a model and an engine. You can also use any server with the OpenAI interface, or an agent such as Claude Code. <b>a</b> @<i>name</i> changes between them.</p></div>
+  </section>
+  <section>
+    <h2>Privacy</h2>
+    <div>
+      <p>With a local model, nothing leaves your computer.</p>
+      <p>With a cloud model or agent, the text of your session goes to that provider. <b>a</b> does not remove passwords or keys from it.</p>
+      <p>Only you can read the session file. <b>a</b> deletes it when the window closes. This page has no trackers.</p>
+    </div>
+  </section>
+  <section id="install">
+    <h2>Install</h2>
+    <div>
+      <p><a class="get" href="https://github.com/Cyronius/terminal-chat/releases/latest">Get the latest release</a></p>
+      <dl>
+        <dt>Windows</dt>
+        <dd>Open <code>a-setup-&lt;version&gt;.exe</code>. It needs no administrator. Windows shows a warning, because the file has no paid signature: select "More info", then "Run anyway".</dd>
+        <dt>Omarchy, Arch</dt>
+        <dd><pre>sudo pacman -U a-terminal-&lt;version&gt;-1-x86_64.pkg.tar.zst</pre></dd>
+        <dt>From source</dt>
+        <dd>This needs Rust and a C compiler.<pre>cargo install --locked --git https://github.com/Cyronius/terminal-chat</pre></dd>
+      </dl>
+    </div>
+  </section>
+  <section>
+    <h2>Bugs</h2>
+    <div><p>This is an early version. It has tests for Windows and Linux. macOS is not tested. Tell us about errors in the <a href="https://github.com/Cyronius/terminal-chat/issues">issue list</a>.</p></div>
+  </section>
+  <section>
+    <h2>License</h2>
+    <div><p>MIT or Apache 2.0, your choice.</p></div>
+  </section>
+</article>
+</main>
+
+<footer class="top"><span>a</span> <span>The demo is made with <a href="https://blood-lang.org/">Blood</a> and <a href="https://serumui.pages.dev/site/">SerumUI</a></span></footer>
+<script type="module" src="page.js"></script>
+</body>
+</html>

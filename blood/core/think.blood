@@ -1,0 +1,31 @@
+// Removes <think>...</think>, which some models write into the answer itself. The same rules as in src/ask.rs, 2026-12-30.
+namespace core
+
+pub struct Think { priv held: str = "", priv inside: bool = false }
+
+pub fn Think.new() -> Think { Think {} }
+
+pub fn Think.push(mut t: Think, text: str) -> str {
+    t.held.push(text)
+    let out = ""
+    while true {
+        let tag = if t.inside { "</think>" } else { "<think>" }
+        let at: Option<u64> = try { .Some(t.held.find(tag)?) } catch { std.NotFound {} => .None }
+        if at is .Some(i) {
+            if !t.inside { out.push(t.held[0..i]) }
+            t.held = t.held[(i + tag.len())..t.held.len()].clone()
+            t.inside = !t.inside
+            continue
+        }
+        // Keep a possible first half of a tag until the next piece arrives.
+        let keep = tag.len() - 1
+        while keep > 0 && !t.held.ends_with(tag[0..keep]) { keep -= 1 }
+        let ready = t.held.len() - keep
+        if !t.inside { out.push(t.held[0..ready]) }
+        t.held = t.held[ready..t.held.len()].clone()
+        break
+    }
+    out
+}
+
+pub fn Think.finish(mut t: Think) -> str { if t.inside { "" } else { std.mem.take(mut t.held) } }

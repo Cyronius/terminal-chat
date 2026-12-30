@@ -1,0 +1,13 @@
+/// The syntax tree of a Bash or PowerShell command. `get.sh` copies the C sources of the parsers into `c`.
+Package {
+    name: "syntax"
+    caps: []
+    ffi: Ffi {
+        symbols: ["a_syntax_tree"]
+        common: Link {
+            c_sources: ["tree.c", "c/runtime/lib.c", "c/bash/parser.c", "c/bash/scanner.c", "c/powershell/parser.c", "c/powershell/scanner.c"]
+            include_dirs: ["c/include", "c/runtime", "c/bash"]
+            c_flags: ["-std=c11", "-O2", "-D_DEFAULT_SOURCE"]
+        }
+    }
+}

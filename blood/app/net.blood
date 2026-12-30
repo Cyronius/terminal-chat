@@ -1,0 +1,239 @@
+// The work of the second thread: a local server through HTTP, a cloud model through curl, or an agent. 2026-12-30
+namespace app
+
+fn tell(sink: std.sync.Sink<News>, move n: News) { let _ = sink.send(move n) }
+
+fn lossy(b: [u8]) -> str {
+    let all = std.bytes.Bytes.new()
+    all.push_bytes(b)
+    std.bytes.Bytes.into_str_lossy(move all)
+}
+
+// Reads the lines of a streamed answer.
+struct Reader { rest: Vec<u8> = [], think: core.Think = core.Think.new(), started: bool = false, done: bool = false, other: str = "", calls: Vec<Call> = [] }
+
+fn Reader.feed(mut r: Reader, bytes: [u8], name: str, sink: std.sync.Sink<News>) fails { Trouble } {
+    r.rest.push_bytes(bytes)
+    let from: u64 = 0
+    for i in 0..r.rest.len() {
+        if r.rest[i] != 10 { continue }
+        let line = lossy(r.rest.slice(from, i))
+        from = i + 1
+        r.line(line, name, sink)?
+    }
+    r.rest = r.rest.slice(from, r.rest.len())
+}
+
+fn Reader.line(mut r: Reader, line: str, name: str, sink: std.sync.Sink<News>) fails { Trouble } {
+    if r.done { return }
+    if !line.starts_with("data:") {
+        if r.other.len() < 500 { r.other.push(line) }
+        return
+    }
+    let data = line[5..line.len()].trim()
+    if data == "[DONE]" {
+        r.done = true
+        return
+    }
+    let d = delta(data) catch { _ => return }
+    if d.error is .Some(e) { fail Trouble { text: "${name}: ${e}" } }
+    if d.hidden && !r.started { tell(sink, .Status("${name} is thinking...")) }
+    if d.text is .Some(t) { r.say(r.think.push(t), sink) }
+    if add_calls(mut r.calls, d.calls) { tell(sink, .Status("${name} is preparing a step...")) }
+}
+
+// A server sends each tool call in pieces that belong together by index.
+fn add_calls(mut calls: Vec<Call>, pieces: str) -> bool {
+    if pieces.is_empty() { return false }
+    let all = items(json_of(pieces))
+    for piece in all {
+        let i = std.num.min(item(piece, "index").as_u64() ?? calls.len(), calls.len())
+        if i == calls.len() { calls.push(Call { id: "call_${i}" }) }
+        let id = item_text(piece, "id") ?? ""
+        if !id.is_empty() { calls[i].id = id }
+        let f = item(piece, "function")
+        calls[i].name.push(item_text(f, "name") ?? "")
+        calls[i].arguments.push(item_text(f, "arguments") ?? "")
+    }
+    !all.is_empty()
+}
+
+fn Reader.say(mut r: Reader, t: str, sink: std.sync.Sink<News>) {
+    if t.is_empty() { return }
+    if !t.trim().is_empty() { r.started = true }
+    tell(sink, .Text(t.clone()))
+}
+
+// Complete lines without the last line end, because the answer itself ends with one.
+fn Reader.lines(mut r: Reader, t: str, sink: std.sync.Sink<News>) { r.say(if r.started { "\n${t}" } else { t.clone() }, sink) }
+
+struct Delta { error: Option<str> = .None, hidden: bool = false, text: Option<str> = .None, calls: str = "" }
+
+fn delta(data: str) -> Delta fails { std.json.Bad } {
+    let out = Delta {}
+    let c = std.json.Cursor.new(std.bytes.of_str(data))
+    if c.opt_field("error")? is .Some(e) { out.error = e.opt_str("message")? }
+    let .Some(all) = c.opt_field("choices")? else { return out }
+    if all.raw()?.len <= 2 { return out }
+    let .Some(d) = all.index(0)?.opt_field("delta")? else { return out }
+    let thought = d.opt_str("reasoning_content")? ?? d.opt_str("reasoning")? ?? ""
+    out.hidden = !thought.is_empty()
+    out.text = d.opt_str("content")?
+    if d.opt_field("tool_calls")? is .Some(c) { out.calls = lossy(c.raw()?) }
+    out
+}
+
+// True when the server answers.
+fn is_up(url: str) -> bool needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } {
+    let limit = http.ClientTimeout { connect_ms: 1500, headers_ms: 1500, total_ms: 1500, idle_ms: 1500 }
+    let s = http.HttpStream.open(http.ClientRequest.get("${url}/models").with_timeout(limit), LOCAL) catch { _ => return false }
+    let ok = s.is_ok()
+    http.HttpStream.close(move s)
+    ok
+}
+
+const LOCAL: http.StreamConfig = http.StreamConfig { allow_http: true, allow_private_ips: true }
+
+// Makes sure that a local server runs, and starts it if we know how.
+fn ready(job: Job, sink: std.sync.Sink<News>, stop: std.tasks.CancelSource) needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.sys.Process, std.tasks.Tasks } fails { Trouble } {
+    if job.start.is_empty() && job.missing.is_none() || is_up(job.url) { return }
+    if job.missing is .Some(m) { fail Trouble { text: "${m} is not installed. `a --setup` can get it" } }
+    let c = std.sys.command(job.start[0])
+    c.args = job.start.slice(1, job.start.len())
+    // It stays when this shell closes.
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: true, detached: true }
+    let child = std.sys.spawn_io(c, options) catch { e => fail Trouble { text: "cannot start ${job.start[0]}: ${e}" } }
+    let began = std.perf.now_ns()
+    let up = false
+    let ended = ""
+    while !up && ended.is_empty() && !stop.token().is_cancelled() && std.perf.now_ns() - began < 180_000 * MS {
+        tell(sink, .Status("Starting ${job.name}... ${(std.perf.now_ns() - began) / 1000 / MS} s"))
+        let state: Result<Option<std.sys.Exit>, std.sys.IoError> = try child.wait_within(300 * MS)
+        up = is_up(job.url)
+        if !up {
+            if state is .Ok(x) { if x is .Some(code) { if !(code is .Code { code: 0 }) { ended = "${code}" } } }
+        }
+    }
+    match std.sys.IoChild.detach(move child) {
+        .Ok(_) => {}
+        .Err(e) => {
+            let std.sys.IoDetachError { child, .. } = move e
+            let _ = try std.sys.IoChild.close(move child)
+        }
+    }
+    if !ended.is_empty() { fail Trouble { text: "${job.start[0]} stopped with ${ended}. Command: ${std.text.join(job.start, " ")}" } }
+    if !up { fail Trouble { text: "${job.name} did not start in 3 minutes" } }
+}
+
+fn from_server(job: Job, sink: std.sync.Sink<News>, stop: std.tasks.CancelSource) needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.sys.Process, std.tasks.Tasks } fails { Trouble } {
+    ready(job, sink, stop)?
+    if job.only_start { return }
+    tell(sink, .Status("${job.name} is reading..."))
+    let r = Reader {}
+    if is_local(job.url) && job.url.starts_with("http://") { through_http(job, sink, mut r, stop)? } else { through_curl(job, sink, mut r, stop)? }
+    r.say(r.think.finish(), sink)
+    if !r.calls.is_empty() { tell(sink, .Calls(r.calls.clone())) }
+}
+
+fn cannot_reach(job: Job, why: str) -> Trouble { Trouble { text: "cannot reach ${job.name}: ${why}" } }
+
+fn through_http(job: Job, sink: std.sync.Sink<News>, mut r: Reader, stop: std.tasks.CancelSource) needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { Trouble } {
+    // The first answer can include the time to load the model.
+    let limit = http.ClientTimeout { connect_ms: 10_000, headers_ms: 600_000, total_ms: 0, idle_ms: 600_000 }
+    let req = http.ClientRequest.post("${job.url}/chat/completions").with_json_body(job.body).with_timeout(limit)
+    if job.key is .Some(k) { req = req.with_bearer(k) catch { _ => fail Trouble { text: "the key of ${job.name} has a character that is not allowed" } } }
+    let s = http.HttpStream.open_with_cancel(req, LOCAL, stop.token()) catch { e => fail cannot_reach(job, e.describe()) }
+    defer http.HttpStream.close(move s)
+    if !s.is_ok() {
+        let text = s.read_all_text() catch { _ => "" }
+        fail Trouble { text: "${job.name} refused the request (${s.status()}): ${first_chars(text, 500)}" }
+    }
+    while !r.done {
+        let piece = s.next_chunk_with_cancel(stop.token()) catch { _ => fail Trouble { text: "the answer stopped early" } }
+        let .Some(b) = piece else { break }
+        r.feed(b, job.name, sink)?
+    }
+}
+
+fn quoted(s: str) -> str { s.replace("\\", "\\\\").replace("\"", "\\\"") }
+
+// curl gets everything through its input, because other programs can see the arguments of a process, and one of them is the key.
+fn through_curl(job: Job, sink: std.sync.Sink<News>, mut r: Reader, stop: std.tasks.CancelSource) needs { std.sys.Process, std.tasks.Tasks } fails { Trouble } {
+    let c = std.sys.command(job.curl)
+    c.args = ["-q", "-sSN", "--fail-with-body", "--connect-timeout", "10", "--speed-limit", "1", "--speed-time", "600", "-K", "-"]
+    let all = "url = \"${quoted(job.url)}/chat/completions\"\nheader = \"Content-Type: application/json\"\n"
+    if job.key is .Some(k) { all.push("header = \"Authorization: Bearer ${quoted(k)}\"\n") }
+    all.push("data-binary = \"${quoted(job.body)}\"\n")
+    let (code, errors) = run_child(c, all, job.name, sink, mut r, true, stop)?
+    if code != 0 && !r.done {
+        // The text of an error often has no line end.
+        r.other.push(lossy(r.rest.view_of()))
+        let what = first_chars(r.other, 500)
+        // curl ends its message with the number of the error.
+        let words = errors.trim().split(" ")
+        fail if what.is_empty() { cannot_reach(job, errors.trim()) } else { Trouble { text: "${job.name} refused the request (${words[words.len() - 1]}): ${what}" } }
+    }
+}
+
+fn from_agent(job: Job, sink: std.sync.Sink<News>, stop: std.tasks.CancelSource) needs { std.sys.Process, std.tasks.Tasks } fails { Trouble } {
+    tell(sink, .Status("${job.name} is working..."))
+    let c = std.sys.command(job.command[0])
+    c.args = job.command.slice(1, job.command.len())
+    let (code, errors) = run_child(c, job.input, job.name, sink, mut Reader {}, false, stop)?
+    if code != 0 {
+        let lines = errors.trim().lines()
+        let last = std.text.join(lines.slice(if lines.len() > 8 { lines.len() - 8 } else { 0 }, lines.len()), "\n")
+        fail Trouble { text: "${job.name} failed with exit code ${code}\n${last}" }
+    }
+}
+
+// Runs a program with this input. Its output is a stream of events, or the answer itself.
+fn run_child(c: std.sys.Command, input: str, name: str, sink: std.sync.Sink<News>, mut r: Reader, events: bool, stop: std.tasks.CancelSource) -> (u8, str) needs { std.sys.Process, std.tasks.Tasks } fails { Trouble } {
+    let child = std.sys.spawn_io(c, std.sys.SpawnOptions.piped()) catch { e => fail Trouble { text: "cannot start ${name}: ${e}" } }
+    let _ = try child.write_all(std.bytes.of_str(input))
+    child.close_stdin()
+    let errors = std.bytes.Bytes.new()
+    let held: Vec<u8> = []
+    let trouble: Option<Trouble> = .None
+    while true {
+        if stop.token().is_cancelled() {
+            trouble = .Some(Trouble { text: "stopped" })
+            break
+        }
+        let buf = std.bytes.Bytes.new()
+        let got: Result<u64, std.sys.IoError> = try child.read_stdout_within(mut buf, 200 * MS)
+        let _ = try child.read_stderr_within(mut errors, 1)
+        match got {
+            .Ok(n) => {
+                if n == 0 { break }
+                if events {
+                    let fed: Result<(), Trouble> = try r.feed(buf.view_of(), name, sink)
+                    if fed is .Err(e) {
+                        trouble = .Some(e.clone())
+                        break
+                    }
+                } else {
+                    // A letter with several bytes can arrive in two parts, so only complete lines go on.
+                    held.push_bytes(buf.view_of())
+                    let end = held.len()
+                    while end > 0 && held[end - 1] != 10 { end -= 1 }
+                    if end > 0 {
+                        let stop = if end > 1 && held[end - 2] == 13 { end - 2 } else { end - 1 }
+                        r.lines(lossy(held.slice(0, stop)).replace("\r\n", "\n"), sink)
+                    }
+                    held = held.slice(end, held.len())
+                }
+            }
+            .Err(e) => if !(e.kind is .TimedOut) { break },
+        }
+    }
+    if trouble is .Some(t) {
+        std.sys.IoChild.abort(move child)
+        fail t.clone()
+    }
+    if !events && !held.is_empty() { r.lines(lossy(held), sink) }
+    let end = std.sys.IoChild.close(move child) catch { e => fail Trouble { text: "${name}: ${e}" } }
+    errors.push_str(end.stderr)
+    let code = match end.status { .Code { code } => code, _ => 1 }
+    (code, lossy(errors.view_of()))
+}

@@ -1,0 +1,25 @@
+namespace faux
+
+fn all(text: str, columns: u64, at_spaces: bool) -> str { std.text.join(wrap(text, columns, at_spaces), "|") }
+
+// Traces: ASK-DEMO
+test "rows fit the width" {
+    assert all("one two three four", 9, true) == "one two|three|four"
+    assert all("one two three four", 9, false) == "one two t|hree four"
+    assert all("12345678 90", 8, true) == "12345678|90"
+    assert all("abcdefghijkl", 8, true) == "abcdefgh|ijkl"
+    assert all("éé日日éé日日éé", 8, true) == "éé日日éé日日|éé"
+    assert all("", 8, true) == "" && all("x", 0, true) == "x"
+}
+
+// Traces: ASK-DEMO
+test "an answer appears letter by letter" {
+    let s = Session.open(.Push)
+    s.enter("git push")
+    s.enter("a")
+    let full = s.rows(40, 100_000)
+    let total = s.letters()
+    assert s.rows(40, total).len() == full.len()
+    assert s.rows(40, 0).len() < s.rows(40, total / 2).len() && s.rows(40, total / 2).len() < full.len()
+    for r in full { assert r.text.char_count() <= 40 && r.text.is_char_boundary(r.head) }
+}

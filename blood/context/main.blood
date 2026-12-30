@@ -1,0 +1,22 @@
+// Prints what `a` knows after these commands: context SCENE COMMAND..., 2026-12-28.
+namespace context
+
+pub fn main() fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let scene = if args[0] == "disk" { faux.Scene.Disk } else if args[0] == "push" { faux.Scene.Push } else { faux.Scene.Script }
+        let s = faux.Shell.open(scene)
+        let t = core.Timeline.new()
+        for line in args.slice(1, args.len()) {
+            // An earlier question: the command, a line break, and its recorded answer.
+            let parts = line.splitn("\n", 2)
+            if parts.len() == 2 {
+                let _ = t.add(core.Entry { cmd: parts[0].clone(), exit: .Some(0), output: parts[1].clone() })
+                continue
+            }
+            let o = s.run(line)
+            let _ = t.add(core.Entry { cmd: line.clone(), exit: .Some(o.code), output: "${o.text}${o.errors}".trim_end() })
+        }
+        std.sys.Stdio.write_out(t.render(.None))?
+    }
+}

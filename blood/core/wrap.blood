@@ -1,0 +1,66 @@
+// Moves a word that does not fit to the next line. Text arrives in pieces, so a part of the word can already show.
+// The same rules as in src/ui.rs, 2026-12-30.
+namespace core
+
+pub struct Wrap { priv width: u64, priv col: u64, priv line: str = "", priv word: str = "", priv fence: bool = false }
+
+// The cursor is at `col`. With 0 columns, for a file or another program, the text stays as it is.
+pub fn Wrap.new(cols: u64, col: u64) -> Wrap {
+    // The last column stays empty, because terminals disagree about the cursor there.
+    Wrap { width: if cols > 0 { cols - 1 } else { 0 }, col }
+}
+
+// A line break in a command, code or a table would change it.
+fn Wrap.fixed(w: Wrap) -> bool { w.fence || (["$$ ", "    ", "\t", "|", "```"].any { s => w.line.starts_with(s) }) }
+
+fn is_space(c: u32) -> bool { c == 32 || c >= 9 && c <= 13 || c == 0x3000 }
+
+pub fn Wrap.push(mut w: Wrap, text: str) -> str {
+    if w.width < 10 { return text.clone() }
+    let out = ""
+    let at: u64 = 0
+    while at < text.len() {
+        let d = std.text.decode_char(text, at)
+        let piece = text[at..(at + d.len)]
+        at += d.len
+        if d.c == 10 {
+            if w.line.trim_start().starts_with("```") { w.fence = !w.fence }
+            w.line.clear()
+            w.word.clear()
+            w.col = 0
+            out.push("\n")
+            continue
+        }
+        let n = if d.c == 9 { 8 - w.col % 8 } else { std.text.char_width(d.c) }
+        w.line.push(piece)
+        let word = std.text.str_width(w.word)
+        if w.col + n > w.width && !w.fixed() {
+            if is_space(d.c) {
+                w.word.clear()
+                w.col = w.width
+                continue
+            }
+            // The terminal itself breaks a word that is longer than a line.
+            if word + n <= w.width {
+                if word > 0 { out.push("\x1b[${word}D\x1b[K") }
+                out.push("\n${w.word}")
+                w.col = word
+            }
+        }
+        w.col = if w.col + n > w.width + 1 { n } else { w.col + n }
+        // Chinese and Japanese text has no spaces and can break after each letter.
+        if is_space(d.c) || n == 2 { w.word.clear() } else { w.word.push(piece) }
+        out.push(piece)
+    }
+    out
+}
+
+// Shows control characters, because they could hide a part of a command.
+pub fn plain(t: str) -> str {
+    let out = ""
+    for c in t.chars() {
+        let hidden = c < 32 && c != 10 && c != 9 || c >= 127 && c < 160
+        if hidden { out.push("\u{fffd}") } else { out.push_scalar(c) }
+    }
+    out
+}

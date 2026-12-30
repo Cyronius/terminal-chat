@@ -1,0 +1,55 @@
+// Small helpers for files and paths, 2026-12-30.
+namespace app
+
+fn on_windows() -> bool { std.os.target() is .Windows }
+
+fn join(folder: str, name: str) -> str { std.path.join_in(std.path.host_flavor(), folder, name) }
+
+fn get(path: str) -> Option<str> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.read_text(path)?) } catch { std.sys.IoError { .. } | std.Malformed { .. } => .None }
+}
+
+// Not write_text: that one waits for the disk, and on a busy computer the terminal stops for seconds.
+fn save(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.write_atomic(path, std.bytes.of_str(text))? }
+
+fn put(path: str, text: str) needs { std.sys.Fs } { let _ = try save(path, text) }
+
+fn drop_file(path: str) needs { std.sys.Fs } { let _ = try std.sys.Fs.remove(path) }
+
+fn drop_folder(path: str) needs { std.sys.Fs } { let _ = try std.sys.Fs.remove_tree(path) }
+
+fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let s = std.sys.Fs.stat(path)?
+        if s.kind is .Symlink { s = std.sys.Fs.stat(std.sys.Fs.resolve(path)?)? }
+        s.kind is .File
+    } catch { std.sys.IoError { .. } => false }
+}
+
+fn stem(path: str) -> str {
+    let name = std.path.file_name_in(std.path.host_flavor(), path) catch { std.NotFound {} => return "" }
+    let dot = name.rfind(".") catch { std.NotFound {} => return name }
+    if dot == 0 { name } else { name[0..dot].clone() }
+}
+
+// The complete path of a program. Like the shell, it uses PATH and on Windows also PATHEXT.
+fn which(name: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    let ends: Vec<str> = [""]
+    if on_windows() {
+        let list = std.sys.Env.var("PATHEXT") ?? ".COM;.EXE;.BAT;.CMD"
+        let known = list.split(";")
+        // A file without an ending is a script for another shell, and Windows cannot start it.
+        let has_end = known.any { e => !e.is_empty() && name.ascii_lower_str().ends_with(e.ascii_lower_str()) }
+        if !has_end { ends = move known }
+    }
+    let folders: Vec<str> = if name.contains("/") || name.contains("\\") { [""] } else {
+        std.path.split_paths(std.sys.Env.var("PATH") ?? "")
+    }
+    for f in folders {
+        for e in ends {
+            let path = if f.is_empty() { "${name}${e}" } else { join(f, "${name}${e}") }
+            if is_file(path) { return .Some(path) }
+        }
+    }
+    .None
+}

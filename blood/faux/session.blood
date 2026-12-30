@@ -1,0 +1,157 @@
+// `a` inside the faux Unix: one timeline for commands, outputs and answers, 2026-12-28.
+namespace faux
+
+pub struct Recorded { pub question: str, pub answer: str, pub offer: str }
+
+pub const NAME: str = "ornith-1.5-9b"
+
+@derive(Copy, Eq) pub enum Kind { Prompt, Output, Error, Answer, Note }
+
+pub struct Line { pub kind: Kind, pub text: str }
+
+pub struct Session {
+    pub shell: Shell
+    pub lines: Vec<Line> = []
+    // The command that `a` offers at the next prompt.
+    pub offer: str = ""
+    priv known: core.Timeline
+}
+
+pub fn Session.open(scene: Scene) -> Session { Session { shell: Shell.open(scene), known: core.Timeline.new() } }
+
+// Exactly what the real `a` gives to the model.
+pub fn Session.known(s: Session) -> str { s.known.render(.None) }
+
+pub fn Session.prompt(s: Session) -> str {
+    let cwd = s.shell.cwd
+    let short = if cwd == HOME { "~" } else if cwd.starts_with("${HOME}/") { "~${cwd[HOME.len()..cwd.len()]}" } else { cwd.clone() }
+    "${short} $$ "
+}
+
+priv fn Session.show(mut s: Session, kind: Kind, text: str) {
+    for l in text.trim_end().lines() { s.lines.push(Line { kind, text: l.clone() }) }
+    if s.lines.len() > 400 { s.lines.drop_front(s.lines.len() - 400) }
+}
+
+// One line that the visitor typed.
+pub fn Session.enter(mut s: Session, line: str) {
+    s.lines.push(Line { kind: .Prompt, text: "${s.prompt()}${line}" })
+    s.offer.clear()
+    let text = line.trim()
+    if text == "a" || text.starts_with("a ") {
+        s.ask(text[1..text.len()].trim())
+        s.shell.history.push(move text)
+        return
+    }
+    let out = s.shell.run(line)
+    if core.is_clear(text) { s.lines.clear() }
+    s.show(.Output, out.text)
+    s.show(if out.code == 0 { .Output } else { .Error }, out.errors)
+    let _ = s.known.add(core.Entry { cmd: line.trim(), exit: .Some(out.code), output: "${out.text}${out.errors}".trim_end() })
+}
+
+priv fn Session.ask(mut s: Session, question: str) {
+    let q = question.trim()
+    if q == "@" { return s.show(.Note, "@${NAME}   the only one in this demo, with recorded answers") }
+    if q.starts_with("--agent") || q == "-a" || q.starts_with("-a ") { return s.show(.Note, "The agent can change files and run commands, and it asks before each step. It is not in this demo.") }
+    if q.starts_with("--") { return s.show(.Note, "This option is not in the demo. `a --help` in the real program shows them all.") }
+    if q.starts_with("@") {
+        let name = q.split(" ")[0].clone()
+        if name != "@${NAME}" { return s.show(.Note, "This demo has only @${NAME}. The real program finds your own models and agents.") }
+        q = q[name.len()..q.len()].trim()
+    }
+    if q.is_empty() && s.known.is_empty() { return s.show(.Note, "Nothing to explain yet. Run a command first, or type a question.") }
+    let cmd = if q.is_empty() { "a" } else { "a '${q.replace("'", "'\\''")}'" }
+    let .Some(r) = recall(s, q) else {
+        return s.show(.Note, "This demo has only recorded answers, and none for this. Try: ${next(s)}")
+    }
+    let answer = "${NAME}: ${r.answer}"
+    s.show(.Answer, answer)
+    s.show(.Note, if r.question == q { "(recorded answer)" } else if r.question.is_empty() { "(recorded answer to `a`)" } else { "(recorded answer to `a ${r.question}`)" })
+    let _ = s.known.add(core.Entry { cmd, exit: .Some(0), output: answer })
+    s.offer = core.suggested(r.answer) ?? ""
+}
+
+const FILLER: str = " a an the this that it its is are was be do does did i we you me my your can could should would to of in on for at and or so please just "
+const GENERAL: str = " why what whats how when happened happen happening mean means explain error errors wrong problem issue fail failed fails failing fix solve repair help now next work working works broken "
+const TOPICS: str = " script python report sales csv file files find where missing run found not exist disk space full big biggest large largest most use uses using used takes take delete remove clean free up safe safely folder log debug git push pushed pull rejected refused branch remote merge rebase commit commits conflict diverged "
+
+// True when the question can be about this session. Then a recorded answer fits it.
+fn on_topic(question: str) -> bool {
+    let q = question.lower().replace("?", " ").replace("'", "").replace(".", " ").replace(",", " ").replace("!", " ")
+    for w in q.split_whitespace() {
+        let w = " ${w} "
+        if !FILLER.contains(w) && !GENERAL.contains(w) && !TOPICS.contains(w) { return false }
+    }
+    true
+}
+
+fn wants(question: str, words: [str]) -> bool {
+    let q = question.lower()
+    for w in words { if q.contains(w) { return true } }
+    false
+}
+
+// The recorded answer for this situation and this question.
+fn recall(s: Session, q: str) -> Option<Recorded> {
+    if !on_topic(q) { return .None }
+    let all = s.known.render(.None)
+    let last = last_output(all)
+    let fix = wants(q, ["fix", "solve", "repair", "how"])
+    match s.shell.scene {
+        .Script => {
+            if last.contains("Total:  ") { return .Some(REPORT_OK) }
+            if !all.contains("FileNotFoundError") { return .None }
+            if all.contains("data/sales.csv\n") { return .Some(FOUND) }
+            .Some(if fix { MISSING_FIX } else { MISSING })
+        }
+        .Disk => {
+            let full = s.shell.is_full()
+            if !full { return if last.contains("Use%") { .Some(FREED) } else { .None } }
+            if all.contains("\t/home/you/shop/debug.log") { return .Some(BIG_FILES) }
+            if last.contains("No space left") && !wants(q, ["most", "big", "large", "delete", "free"]) { return .Some(NO_SPACE) }
+            if all.contains("100%") || all.contains("No space left") { .Some(FULL) } else { .None }
+        }
+        .Push => {
+            if last.contains("divergent branches") { return .Some(DIVERGED) }
+            if last.contains("rebased and updated") { return .Some(REBASED) }
+            if last.contains("9c1f0ab  main -> main") { return .Some(PUSHED) }
+            if last.contains("[rejected]") { .Some(REJECTED) } else { .None }
+        }
+    }
+}
+
+// The newest entry that is not a question to `a`.
+fn last_output(all: str) -> str {
+    let entries = all.split("]\n\n$$ ")
+    for back in 0..entries.len() {
+        let e = entries[entries.len() - 1 - back].clone()
+        if back + 1 == entries.len() && e.starts_with("$$ ") { return e[2..e.len()].clone() }
+        if !e.starts_with("a\n") && !e.starts_with("a '") { return move e }
+    }
+    ""
+}
+
+// The next step of the story, for the button and for a question without an answer.
+pub fn next(s: Session) -> str {
+    if !s.offer.is_empty() { return s.offer.clone() }
+    let all = s.known.render(.None)
+    let last = last_output(all)
+    match s.shell.scene {
+        .Script => {
+            if last.contains("Total:  ") { return if all.contains("The last command ran the report") { "" } else { "a" } }
+            if !all.contains("FileNotFoundError") { return "python report.py" }
+            if all.contains("data/sales.csv\n") { "a how do i fix it" } else { "a why" }
+        }
+        .Disk => {
+            if !s.shell.is_full() { return if !last.contains("Use%") { "df -h" } else if all.contains("a read-only disk check") { "" } else { "a" } }
+            if all.contains("\t/home/you/shop/debug.log") { return "a what can i delete" }
+            if all.contains("100%") || all.contains("No space left") { "a what uses the most space" } else { "df -h" }
+        }
+        .Push => {
+            if last.contains("9c1f0ab  main -> main") { return if all.contains("The last `git push` succeeded") { "" } else { "a" } }
+            if last.contains("rebased and updated") { return "a what now" }
+            if last.contains("[rejected]") || last.contains("divergent") { "a" } else { "git push" }
+        }
+    }
+}

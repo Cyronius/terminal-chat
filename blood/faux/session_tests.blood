@@ -1,0 +1,70 @@
+namespace faux
+
+// Follows only the proposed steps, as a visitor who presses the button.
+fn play(scene: Scene) -> Session {
+    let s = Session.open(scene)
+    for _ in 0..12u64 {
+        let line = next(s)
+        if line.is_empty() { break }
+        s.enter(line)
+    }
+    s
+}
+
+fn typed(s: Session) -> str { std.text.join(s.shell.history, "\n") }
+
+// Traces: ASK-DEMO
+test "the script story ends with a report" {
+    let s = play(.Script)
+    assert typed(s) == "python report.py\na why\nfind / -name sales.csv 2>/dev/null\na how do i fix it\ncd data && python ../report.py\na"
+    assert s.known().contains("Total:  475")
+}
+
+// Traces: ASK-DEMO
+test "the disk story ends with free space" {
+    let s = play(.Disk)
+    assert typed(s) == "df -h\na what uses the most space\ndu -ah / | sort -rh | head -20\na what can i delete\nrm -v /home/you/shop/debug.log\ndf -h\na"
+    assert s.known().contains("17G  68% /") || s.known().contains("68% /")
+}
+
+// Traces: ASK-DEMO
+test "the push story ends with a push" {
+    let s = play(.Push)
+    assert typed(s) == "git push\na\ngit pull --rebase origin main\na what now\ngit push\na"
+}
+
+// Traces: ASK-DEMO
+test "other commands between the steps change nothing" {
+    let s = Session.open(.Script)
+    for l in ["ls", "python report.py", "ls -la", "a what went wrong?", "cat report.py"] { s.enter(l) }
+    assert !s.known().contains("went")
+    s.enter("a why")
+    assert s.offer == "find / -name sales.csv 2>/dev/null"
+    s.enter("grep -rn lamp .")
+    s.enter("find . -name sales.csv")
+    s.enter("a")
+    assert s.offer == "cd data && python ../report.py"
+}
+
+// Traces: ASK-CLEAR
+test "clear removes what `a` knows" {
+    let s = Session.open(.Push)
+    s.enter("git push")
+    s.enter("clear")
+    assert s.lines.is_empty() && s.known().is_empty()
+    s.enter("a")
+    assert s.lines[1].text.starts_with("Nothing to explain yet") && s.known().is_empty()
+}
+
+// Traces: ASK-DEMO
+test "a question without a recorded answer says so" {
+    let s = Session.open(.Disk)
+    s.enter("df -h")
+    for q in ["a what is the capital of France", "a write a poem", "a é日", "a @claude why", "a -a rm it", "a --setup", "a @"] {
+        s.enter(q)
+        assert s.lines[s.lines.len() - 1].kind == .Note && s.offer.is_empty() && !s.known().contains(q)
+    }
+    s.enter("a @ornith-1.5-9b which files are large?")
+    s.enter("a what's using the space?")
+    assert s.offer.starts_with("du -ah")
+}

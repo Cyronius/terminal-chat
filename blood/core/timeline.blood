@@ -1,0 +1,185 @@
+// The commands and outputs that `a` knows. The same rules as src/timeline.rs, 2026-12-28.
+namespace core
+
+const MAX_OUTPUT: u64 = 3000
+const MAX_TOTAL: u64 = 10_000
+const MAX_ENTRIES: u64 = 60
+const MAX_SAVED: u64 = 1_000_000
+
+pub struct Entry { pub cmd: str, pub exit: Option<i32>, pub output: str }
+
+priv struct Row { number: u64, entry: Entry }
+
+pub struct Timeline { priv rows: Vec<Row> = [], priv next: u64 = 0 }
+
+pub fn is_clear(cmd: str) -> bool {
+    let c = cmd.trim().ascii_lower_str()
+    c == "cls" || c == "clear" || c == "clear-host"
+}
+
+pub fn Timeline.new() -> Timeline { Timeline {} }
+
+// What happens to the files with the complete outputs, because this package has no access to files.
+@derive(Eq, Show)
+pub enum Change { Nothing, Forget, Save { number: u64, output: str, old: Option<u64> } }
+
+pub fn Timeline.add(mut t: Timeline, move e: Entry) -> Change {
+    if is_clear(e.cmd) {
+        t.rows.clear()
+        return .Forget
+    }
+    if e.cmd.trim().is_empty() { return .Nothing }
+    t.next += 1
+    let output = condense(e.output, MAX_OUTPUT)
+    let whole = if e.output.len() > MAX_OUTPUT / 2 { shorten(e.output, MAX_SAVED) } else { "" }
+    t.rows.push(Row { number: t.next, entry: Entry { output, ..e } })
+    let old: Option<u64> = .None
+    if t.rows.len() > MAX_ENTRIES {
+        old = .Some(t.rows[0].number)
+        t.rows.drop_front(1)
+    }
+    if whole.is_empty() && old is .None { .Nothing } else { .Save { number: t.next, output: whole, old } }
+}
+
+pub fn Timeline.is_empty(t: Timeline) -> bool { t.rows.is_empty() }
+
+pub fn Timeline.last(t: Timeline) -> Option<Entry> {
+    if t.rows.is_empty() { return .None }
+    .Some(t.rows[t.rows.len() - 1].entry.clone())
+}
+
+// Old outputs go first. The commands stay, because they are short and show what the user did.
+pub fn Timeline.render(t: Timeline, running: Option<Entry>) -> str {
+    let room = MAX_TOTAL
+    let parts: Vec<str> = []
+    let rows = t.rows.clone()
+    if running is .Some(e) {
+        rows.push(Row { number: 0, entry: Entry { cmd: e.cmd.clone(), exit: .None, output: condense(e.output, MAX_OUTPUT) } })
+    }
+    let count = rows.len()
+    for back in 0..count {
+        let i = count - 1 - back
+        let e = rows[i].entry
+        let n = rows[i].number
+        let again = false
+        for j in (i + 1)..count {
+            if rows[j].entry.cmd.trim() == e.cmd.trim() { again = true }
+        }
+        let lines = e.output.lines().len()
+        let output = if e.output.is_empty() {
+            ""
+        } else if again && lines > 3 {
+            "[output #${n} removed, because the same command ran again later]"
+        } else if e.output.len() <= room || i + 1 == count {
+            // The newest output always stays.
+            e.output.clone()
+        } else {
+            "[output #${n} removed: ${lines} lines]"
+        }
+        let used = output.len() + e.cmd.len()
+        room = if used > room { 0 } else { room - used }
+        let end = match e.exit { .Some(c) => "[exit code ${c}]", .None => "[still running]" }
+        let gap = if output.is_empty() { "" } else { "\n" }
+        let cmd = shorten(e.cmd, MAX_OUTPUT)
+        parts.push("$$ ${cmd}\n${output}${gap}${end}\n\n")
+    }
+    parts.reverse()
+    std.text.join(parts, "")
+}
+
+// Shortens output only when it is too long: similar lines first, then the middle, but not its errors.
+pub fn condense(text: str, max: u64) -> str {
+    if text.len() <= max { return text.clone() }
+    let text = squeeze(text)
+    if text.len() <= max { return move text }
+    let start = cut_down(text, max / 4)
+    let end = cut_up(text, text.len() - max / 2)
+    let middle = text[start..end].clone()
+    let errors = ""
+    for l in middle.lines() {
+        if !is_error(l) { continue }
+        let l = shorten(l.trim_end(), 300)
+        if errors.len() + l.len() > max / 4 { break }
+        errors.push(l)
+        errors.push("\n")
+    }
+    let what = if errors.is_empty() { "removed" } else { "removed, except these errors" }
+    let head = text[0..start].trim_end()
+    let tail = text[text.skip_bytes(end) { b => b == 10 }..text.len()]
+    "${head}\n[... ${middle.len()} characters ${what} ...]\n${errors}${tail}"
+}
+
+// Both prefer the end of a line, if there is one close.
+fn cut_down(text: str, at: u64) -> u64 {
+    let at = text.floor_char_boundary(at)
+    let n = text[0..at].clone().rfind("\n") catch { _ => return at }
+    if at - n < 300 { n + 1 } else { at }
+}
+
+fn cut_up(text: str, at: u64) -> u64 {
+    let at = char_after(text, at)
+    let n = text.find_from("\n", at) catch { _ => return at }
+    if n - at < 300 { n + 1 } else { at }
+}
+
+fn char_after(text: str, at: u64) -> u64 {
+    loop (i: u64 = at) {
+        if text.is_char_boundary(i) { break i }
+        continue(i + 1)
+    }
+}
+
+fn is_error(line: str) -> bool {
+    let l = line.lower()
+    for w in ["error", "fail", "exception", "panicked", "fatal", "cannot", "can't", "not found", "denied", "traceback", "undefined"] {
+        if l.contains(w) { return true }
+    }
+    false
+}
+
+fn shape(line: str) -> str {
+    let out = ""
+    for c in line.chars() {
+        let digit = c >= 48 && c <= 57
+        let bar = c == 0x2588 || c == 0x2591
+        if !digit && !bar && !is_filler(c) { out.push_scalar(c) }
+    }
+    out
+}
+
+fn is_filler(c: u32) -> bool {
+    for b in "#=>.-|/\\ ".chars() {
+        if b == c { return true }
+    }
+    false
+}
+
+// "Downloaded 10%" and "Downloaded 11%" are the same line with other numbers.
+fn squeeze(text: str) -> str {
+    let lines = text.lines()
+    let shapes = lines.map { l => shape(l) }
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < lines.len() {
+        let end = i + 1
+        while end < lines.len() && shapes[end] == shapes[i] { end += 1 }
+        let same = end - i
+        if same > 4 && !is_error(lines[i]) {
+            out.push(lines[i].clone())
+            out.push("[... ${same - 2} similar lines ...]")
+            out.push(lines[end - 1].clone())
+        } else {
+            for j in i..end { out.push(lines[j].clone()) }
+        }
+        i = end
+    }
+    std.text.join(out, "\n")
+}
+
+// Keeps the start and more of the end, because errors are usually last.
+pub fn shorten(s: str, max: u64) -> str {
+    if s.len() <= max { return s.clone() }
+    let head = s.floor_char_boundary(max / 3)
+    let tail = char_after(s, s.len() - (max - max / 3))
+    "${s[0..head]}\n[... ${tail - head} characters removed ...]\n${s[tail..s.len()]}"
+}

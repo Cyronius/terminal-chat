@@ -1,0 +1,22 @@
+// The same cases as the tests in src/marks.rs, 2026-12-30.
+namespace core
+
+test "marks that arrive in two parts" {
+    let all = "x\x1b[1my\x1b]133;D;3\x07$$ \x1b]133;B\x1b\\z\x1b]133;C;ls%20-l\x07"
+    let bytes = std.bytes.of_str(all)
+    for cut in 0..bytes.len() {
+        let s = Splitter.new()
+        let pieces = s.push(bytes[0..cut])
+        for p in move s.push(bytes[cut..]) { pieces.push(move p) }
+        let text = std.bytes.Bytes.new()
+        let marks: Vec<Mark> = []
+        for p in pieces {
+            match p {
+                .Text(t) => text.push_bytes(t),
+                .Mark(m) => marks.push(m.clone()),
+            }
+        }
+        assert (text.to_str() ?? "") == "x\x1b[1my$$ z"
+        assert marks == [Mark.CommandDone(3), Mark.PromptEnd, Mark.OutputStart("ls -l")]
+    }
+}

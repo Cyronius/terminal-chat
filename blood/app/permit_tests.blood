@@ -1,0 +1,158 @@
+// The same cases as the tests in src/permit.rs, and more about links, 2026-12-30.
+namespace app
+
+fn is_denied(c: str, rule: str, k: Kind) -> bool needs { syntax.Parser } { parse_command(c, k).denied(c, rule, k) }
+
+// Traces: ASK-PERM-PARSE
+test "a deny rule finds the command in every form" {
+    provide { syntax.Parser } {
+        for c in ["git push", "GIT  push origin", "git -C folder push", "git -c a=b --no-pager push -f", "echo x && git push", "ls; git push", "ls | git push", "C:/bin/git.exe push"] {
+            assert is_denied(c, "git push", .Bash)
+            assert is_denied(c, "git push", .PowerShell)
+        }
+        for c in [
+            "echo $$(git push)", "(cd x; git push)", "X=1 git push", "env X=1 git push", "sudo git push", "bash -c 'cd x && git push'", "eval \"git push\"",
+            "for i in 1; do git push; done", "if true; then git push; fi", "f() { git push; }; f", "g\\it push", "'git' push", "g'i't push", "echo `git push`",
+            "find . -exec git push \\;", "ls | xargs git push", "/usr/bin/git push", "! git push", "git push &", "git \\\n push", "cat <(git push)",
+        ] { assert is_denied(c, "git push", .Bash) }
+        for c in ["& 'git' push", "if ($$?) { git push }", "iex 'git push'", "ls | % { git push }", "Start-Process git push", "powershell -Command 'git push'", "echo (git push)", "cmd /c 'git push'"] {
+            assert is_denied(c, "git push", .PowerShell)
+        }
+        for c in ["git pushx", "git commit -m push", "git log push", "echo git push", "git commit -m 'git push'", "git status"] {
+            assert !is_denied(c, "git push", .Bash)
+            assert !is_denied(c, "git push", .PowerShell)
+        }
+        for c in ["rm -rf x", "rm -fr x", "rm -r -f x", "rm x -rfv"] { assert is_denied(c, "rm -rf", .Bash) }
+        assert !is_denied("rm -r x", "rm -rf", .Bash)
+        assert is_denied("del x", "Remove-Item", .PowerShell) && is_denied("Remove-Item x", "rm", .PowerShell)
+    }
+}
+
+// Traces: ASK-PERM-PARSE
+test "a rule needs one command that is fully known" {
+    provide { syntax.Parser } {
+        for k in [Kind.Bash, Kind.PowerShell] {
+            for x in [("git commit -m x", "git commit"), ("cargo test --all", "cargo test"), ("rm a.txt", "rm a.txt"), ("npm run build", "npm run build"), ("git -c x status", "git -c x status"), ("python 'a b.py'", "python 'a b.py'")] {
+                assert parse_command(x.0, k).rule(x.0) == .Some(x.1.clone())
+            }
+            for c in ["git status; rm x", "git status && rm x", "git status | sh", "git status > x", "git status $$(rm x)", "git status\nrm x", "rm $$x", "$$x push", "", "git status \u{1b}[2K", "git status\u{a0}x"] {
+                assert parse_command(c, k).rule(c).is_none()
+            }
+        }
+        assert parse_command("./git status", .Bash).rule("./git status") == .Some("./git status")
+        assert parse_command(".\\git status", .PowerShell).rule(".\\git status") == .Some(".\\git status")
+        for c in [
+            "git status `rm x`", "eval ls", "source x", ". x", "bash -c ls", "env ls", "X=1 ls", "git status &", "cat < x", "cat <<E\nx\nE", "ls {a,b}", "git status $$'x'", "f() { ls; }", "echo \"$$x\"", "git 'status",
+            "edits in the project", "MCP tool: a/b",
+        ] { assert parse_command(c, .Bash).rule(c).is_none() }
+        for c in [
+            "iex ls", "& $$x", "& 'git' status", "powershell -EncodedCommand AAAA", "ls | % { ls }", "git status `\n x", "$$x = 1", "git --% status", "Get-Item @x", "git status \u{201c}x\u{201d}", "cat .\"./x\"",
+            "[IO.File]::Delete('x')", "ls -Path:$$x",
+        ] { assert parse_command(c, .PowerShell).rule(c).is_none() }
+    }
+}
+
+fn is_free(c: str, k: Kind, root: str) -> bool needs { syntax.Parser, std.sys.Fs } { parse_command(c, k).only_reads(k, root, root) }
+
+// Traces: ASK-PERM-READ
+test "only commands that read the project are free" {
+    provide { std.sys.Host, syntax.Parser } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        std.sys.Fs.make_dir_all(join(root, "sub"))?
+        put_in(root, ".git/config", "[core]\n\tbare = false\n")?
+        let wrong: Vec<str> = []
+        for c in [
+            "ls", "ls -la src", "cat a.txt | head -5", "grep -rn 'foo\\|bar' . 2>/dev/null", "find . -name '*.rs' -type f", "find . -maxdepth 2 | sort | uniq -c", "wc -l *.py", "git status",
+            "git log --oneline -5", "git diff HEAD~2 -- src/a.rs", "git show HEAD:a.txt", "git branch -a", "cd sub && ls", "sed -n '1,20p' a.txt", "rg -n foo src", "echo \"/etc is a folder\"", "ls 2>&1", "sort -t, -k2 -n a",
+            "cat < a.txt", "python --version", "pwd; ls",
+        ] { if !is_free(c, .Bash, root) { wrong.push("bash asks: ${c}") } }
+        for c in [
+            "ls", "Get-ChildItem -Recurse -Filter *.rs", "cat a.txt | select -First 5", "Get-Content 'a b.txt' -Tail 3", "sls foo *.txt", "git status 2>$$null", "git status 2>&1", "gci src,sub", "git log --oneline -5", "cd sub; ls",
+            "ls | where Length -gt 5 | sort Name", "Get-Content -Path:a.txt",
+        ] { if !is_free(c, .PowerShell, root) { wrong.push("powershell asks: ${c}") } }
+        for c in [
+            "cat ~/.ssh/id_rsa", "cat ../x", "cat /etc/passwd", "cat sub/../../x", "cat {/etc/passwd,x}", "cat .*/x", "cat .?/x", "cat \"$$HOME/x\"", "cat $$x", "cat < ../x", "cat < ~/x", "cd ..", "cd", "cd -", "cd sub && cat ../../x", "cd sub && cat ../a", "grep --file=../x a", "grep -f../x a",
+            "find . -delete", "find . -exec rm {} \\;", "find . -fprint x", "find -L .", "find ..", "ls > a.txt", "ls >> a.txt", "ls &> a", "ls >& a", "ls | tee a", "sort -o a b", "sort -no a b", "sort --out=a b", "sort --compress-prog=x b", "uniq a b", "rg --pre x y", "rg -z a", "grep -R a .",
+            "git diff --output=a", "git diff --outp=a", "git log --ext-diff", "git grep -Ovi x", "git branch new", "git tag v1", "git -C sub status", "git push", "git fetch", "git stash", "git status --help", "cd sub && git status", "git diff --no-index ../a b", "git remote update",
+            "sed -i s/a/b/ a", "sed -n 'w x' a", "sed -n '1p' -i a", "awk 1 a", "curl x", "./ls", "PATH=. ls", "ls &", "ls; rm x", "env", "echo $$(rm x)", "python a.py", "tail -f/etc/x", "rm a", "alias ls=rm; ls", "ls() { rm x; }; ls", "\\../ls",
+            "ls -L sub", "diff -r sub x", "cat **/x",
+        ] { if is_free(c, .Bash, root) { wrong.push("bash is free: ${c}") } }
+        for c in [
+            "cat ..\\x", "cat a,..\\x", "cat a,..\\..\\x", "gc C:\\Windows\\win.ini", "gc Env:PATH", "ls HKLM:\\", "gc FileSystem::C:\\x", "gc ~\\x", "gc -Path:..\\x", "gc \"$$home\\x\"", "gc .\"./x\"", "ls | % { rm $$_ }", "ls | where { rm x }", "ls > a", "ls a>b", "ls>a", "ls 2>a", "ls a 2>b", "ls a>>b", "ls a*>b",
+            "ls 3>$$x", "ls | Out-File a", "Set-Content a b", "sc a b", "curl x", "iex ls", "& ls", "Remove-Item a", "(ls).Delete()", "ls (rm x)", "rg 'a\" --pre=x \"b' .", "git status; git push", "sort -o a b > c", "ls -FollowSymlink", "gc `\"x", "start a", "cd ..; ls", "gc \u{2018}x\u{2019}", "select @{n='x';e={rm x}}",
+        ] {
+            // Drives exist only on Windows.
+            if is_free(c, .PowerShell, root) && (on_windows() || !c.contains("C:")) { wrong.push("powershell is free: ${c}") }
+        }
+        assert wrong == []
+        for bad in ["[core]\n fsmonitor = x", "[diff \"x\"]\n textconv = x", "[include]\n path = x", "[filter \"x\"]\n clean = x"] {
+            save(join(root, ".git/config"), bad)?
+            assert !is_free("git status", .Bash, root)
+        }
+    }
+}
+
+// Traces: ASK-PERM-READ
+test "a link does not lead a free command out of the project" {
+    provide { std.sys.Host, std.os.Libc, syntax.Parser } {
+        // Windows permits links only for administrators.
+        if on_windows() { return }
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let top = std.sys.Fs.resolve(dir.path())?
+        let root = join(top, "project")
+        put_in(top, "private/deep/key", "secret")?
+        put_in(root, "sub/a.txt", "x")?
+        std.os.symlink(join(top, "private/deep"), join(root, "link"))?
+        std.os.symlink(join(top, "private/deep/key"), join(root, "sub/note.txt"))?
+        std.os.symlink("sub", join(root, "same"))?
+        for c in ["cat link/key", "cat link/../deep/key", "cat li*/key", "cat l?nk/key", "cat sub/n*", "cat */note.txt", "cd link && cat key", "cd sub && cat ../link/key", "cat < link/key", "cat sub/*.txt"] { assert !is_free(c, .Bash, root) }
+        for c in ["cat sub/a.txt", "cat sub/a*", "cat same/a.txt", "ls s*b", "ls x*"] { assert is_free(c, .Bash, root) }
+    }
+}
+
+// Traces: ASK-PERM-SCOPE
+test "each answer is valid only in its scope" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let file = join(join(dir.path(), "cfg"), "config.toml")
+        let (one, two) = (join(dir.path(), "s1"), join(dir.path(), "s2"))
+        for d in [one.clone(), two.clone()] { std.sys.Fs.make_dir_all(d)? }
+        let r = Rules.load(file, .Some(one.clone()))?
+        r.add("/work/a", "cargo test", .Session)?
+        r.add("/work/a", "git commit", .Project)?
+        r.add("/work/a", "git add", .Global)?
+        r.add("/work/a", "git add", .Global)?
+        for x in [(one.clone(), "/work/a", [true, true, true]), (one.clone(), "/work/b", [false, false, true]), (two.clone(), "/work/a", [false, true, true])] {
+            let r = Rules.load(file, .Some(x.0.clone()))?
+            assert [r.allows(x.1, "cargo test"), r.allows(x.1, "git commit"), r.allows(x.1, "git add")] == x.2
+        }
+        let saved = std.sys.Fs.read_text(file)?
+        assert saved.split("git add").len() == 2 && !saved.contains("cargo test")
+        let c = Config.load(file)?
+        c.set_rules(.Some("/work/a"), [])?
+        c.set_rules(.None, [])?
+        c.save()?
+        let left = Config.load(file)?
+        assert left.allow.is_empty() && left.projects.is_empty()
+    }
+}
+
+// Traces: ASK-PERM-SCOPE
+test "the project is the git folder but never the home folder" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let home = join(std.sys.Fs.resolve(dir.path())?, "home")
+        let deep = join(join(join(home, "repo"), "src"), "x")
+        std.sys.Fs.make_dir_all(deep)?
+        assert project_of(deep, home) == deep
+        std.sys.Fs.make_dir_all(join(home, ".git"))?
+        assert project_of(deep, home) == deep
+        std.sys.Fs.make_dir_all(join(join(home, "repo"), ".git"))?
+        assert project_of(deep, home) == join(home, "repo")
+    }
+}

@@ -1,0 +1,387 @@
+// Looks if a command can work here: its programs and options must exist. The same as src/check.rs, 2026-12-30.
+namespace app
+
+const MAX_HELP: u64 = 3000
+
+// These only print their help for `--help`. Other programs are never started.
+const HELPFUL: [str; 61] = [
+    "awk", "base64", "basename", "cat", "cksum", "comm", "cp", "curl", "cut", "date", "dd", "df", "diff", "dirname", "du", "env", "find", "fold", "gawk",
+    "grep", "gzip", "head", "id", "join", "less", "ln", "ls", "md5sum", "mkdir", "mktemp", "mv", "nl", "od", "paste", "patch", "ps", "readlink", "realpath",
+    "rg", "rm", "rmdir", "sed", "seq", "sha1sum", "sha256sum", "shuf", "sort", "split", "stat", "tac", "tail", "tar", "tee", "touch", "tr", "uniq", "unzip",
+    "wc", "which", "xargs", "xxd",
+]
+
+// Kinds after "-" can be a value here, or the help text does not list all options.
+const NOT_CHECKED: [str; 15] = [
+    "chmod", "test", "expr", "kill", "pkill", "killall", "ffmpeg", "ffprobe", "openssl", "java", "gcc", "g++", "cc", "clang", "ld",
+]
+
+// Everything after the first name belongs to another program.
+const STARTS_OTHERS: [str; 26] = [
+    "python", "python3", "py", "node", "perl", "ruby", "php", "ssh", "bash", "sh", "zsh", "npx", "uvx", "docker", "podman", "kubectl", "xargs", "env", "nohup",
+    "time", "timeout", "nice", "setsid", "watch", "parallel", "strace",
+]
+
+@derive(Eq, Show)
+pub struct Wrong {
+    pub what: str,
+    // The real options or similar names, for the model.
+    pub real: str = "",
+    // For the format of the second answer.
+    pub limit: Option<Options> = .None,
+}
+
+@derive(Eq, Show)
+enum Cmdlet {
+    Unknown(str),
+    // The full name and the parameters.
+    Known(str, Vec<Parameter>),
+    Other,
+}
+
+@derive(Eq, Show)
+struct Parameter {
+    // The name and its aliases.
+    names: Vec<str> = [],
+    // Depends on the folder.
+    dynamic: bool = false,
+    // Only parameters of the same set go together. Empty means that it is in all sets.
+    sets: Vec<str> = [],
+}
+
+// The shell of this session, and what the check must know about it.
+struct Shell { shell: Kind, path: str, session: Option<str>, own: Vec<str> }
+
+// The first problem in the command. None also when nothing is known about a program.
+fn check(command: str, x: Shell, mut s: Screen) -> Option<Wrong> needs { Win, Posix, std.os.Libc, syntax.Parser, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Signals, std.sys.FsSys } {
+    let parsed = parse_command(command, x.shell)
+    // A small model can join two commands, with the next "$ " still between them.
+    if !parsed.is_whole() || command.contains(" $$ ") || command.contains("think>") {
+        return .Some(Wrong { what: "the last line is not one complete command" })
+    }
+    if parsed.chain && x.shell is .PowerShell && is_old_powershell(x.path) {
+        return .Some(Wrong { what: "PowerShell 5.1 does not know && and ||", real: "a semicolon between two commands" })
+    }
+    let parts: Vec<(str, Vec<str>)> = []
+    for p in parsed.parts {
+        if p.is_empty() { continue }
+        let .Some(name) = p[0] else { continue }
+        let args: Vec<str> = []
+        for w in p.slice(1, p.len()) { if w is .Some(a) { args.push(a.clone()) } }
+        parts.push((name.clone(), args))
+    }
+    let known = if x.shell is .PowerShell { cmdlets(parts, x, mut s) } else { [] }
+    for p in parts {
+        let (name, args) = p
+        if has_any(name, "/\\&") { continue }
+        let low = name.lower()
+        let found = Cmdlet.Other
+        for k in known { if k.0 == low { found = k.1.clone() } }
+        let wrong: Option<Wrong> = match found {
+            .Unknown(near) => if x.own.contains(name) { .None } else { .Some(Wrong { what: "there is no command ${name} in PowerShell here", real: near.clone() }) },
+            .Known(full, params) => {
+                let used: Vec<str> = []
+                for a in args { if is_option(a, command) { used.push(a.clone()) } }
+                parameters(name, full, params, used)
+            }
+            .Other => native(name, args, command, x, mut s),
+        }
+        if wrong.is_some() { return wrong }
+    }
+    .None
+}
+
+// A word in quotes, such as '-5 degrees', is text in PowerShell and often in other shells.
+fn is_option(w: str, command: str) -> bool {
+    if w.len() < 2 || !w.starts_with("-") || digits(w[1..2]) { return false }
+    !command.contains("'${w}") && !command.contains("\"${w}")
+}
+
+fn native(name: str, all: Vec<str>, command: str, x: Shell, mut s: Screen) -> Option<Wrong> needs { Win, Posix, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Signals, std.sys.FsSys } {
+    if x.own.contains(name) || !(x.shell is .PowerShell) && built_in().contains(name) { return .None }
+    let .Some(path) = which(name) else {
+        // PowerShell was asked before, and it knows more than the PATH.
+        if x.shell is .PowerShell { return .None }
+        let shell = match x.shell { .Bash => "bash", .Zsh => "zsh", .PowerShell => "PowerShell", .Other => "not a shell" }
+        return .Some(Wrong { what: "there is no program ${name} here, and the shell is ${shell}" })
+    }
+    if name == "sudo" {
+        if all.is_empty() || all[0].starts_with("-") { return .None }
+        return native(all[0], all.slice(1, all.len()), command, x, mut s)
+    }
+    let name = if name.ends_with(".exe") { name[0..(name.len() - 4)].clone() } else { name.clone() }
+    if one(name, NOT_CHECKED) { return .None }
+    let page: Vec<str> = [name.clone()]
+    let args = all.clone()
+    if one(name, WITH_SUBCOMMANDS) {
+        let names: u64 = 0
+        while names < 2 && names < args.len() && !args[names].starts_with("-") { names += 1 }
+        if names == 0 { return .None }
+        for a in args.slice(0, names) { page.push(a.clone()) }
+        args = args.slice(1, args.len())
+    }
+    let others = one(name, STARTS_OTHERS)
+    let find = name == "find"
+    let end = args.find_index { a => a == "--" || find && one(a, ["-exec", "-execdir", "-ok", "-okdir"]) }
+    if end.is_none() && others { end = args.find_index { a => !a.starts_with("-") } }
+    let used: Vec<str> = []
+    for a in args.slice(0, end ?? args.len()) { if is_option(a, command) { used.push(a.clone()) } }
+    if used.is_empty() { return .None }
+    let .Some(text) = help_text(page, path, mut s) else { return .None }
+    let help = Help.new(text)
+    let .Some(bad) = (used.find_index { a => !help.has(a, find) }) else { return .None }
+    if page.len() > 2 { page.truncate(2) }
+    let options = [(o.0.clone(), o.1) for o in help.options.entries()]
+    options.sort()
+    .Some(Wrong {
+        what: "${std.text.join(page, " ")} has no option ${used[bad]}",
+        real: help.lines.clone(),
+        limit: .Some(Options { program: page, kind: .Unix { options, single: find, others } }),
+    })
+}
+
+fn parameters(name: str, full: str, params: Vec<Parameter>, used: Vec<str>) -> Option<Wrong> {
+    let all_sets: Vec<str> = []
+    for p in params { for s in p.sets { all_sets.push(s.clone()) } }
+    all_sets.sort()
+    all_sets.dedup()
+    let sets: Vec<Vec<str>> = []
+    let groups: Vec<str> = []
+    for s in all_sets {
+        let names: Vec<str> = []
+        let own: Vec<str> = []
+        for p in params {
+            if p.sets.is_empty() || p.sets.contains(s) { for n in p.names { names.push(n.clone()) } }
+            if p.sets.contains(s) { own.push("-${p.names[0]}") }
+        }
+        sets.push(names)
+        groups.push(std.text.join(own, " "))
+    }
+    if sets.is_empty() {
+        let names: Vec<str> = []
+        for p in params { for n in p.names { names.push(n.clone()) } }
+        sets.push(names)
+    }
+    let limit: Option<Options> = .Some(Options { program: [full.clone()], also: .Some(name.clone()), kind: .PowerShell(sets) })
+    // The sets that accept all options until now. None when each set is still possible.
+    let together: Option<Vec<str>> = .None
+    for a in used {
+        let .Some(at) = parameter(params, a) else {
+            let who = if full.lower() == name.lower() { "${name} has" } else { "${name} is ${full} here, and has" }
+            let real = std.text.join(["-${p.names[0]}" for p in params], " ")
+            return .Some(Wrong { what: "${who} no option ${a}", real, limit })
+        }
+        if params[at].sets.is_empty() { continue }
+        let both: Vec<str> = []
+        for s in params[at].sets { if together is .Some(t) { if t.contains(s) { both.push(s.clone()) } } else { both.push(s.clone()) } }
+        together = .Some(both)
+    }
+    let .Some(left) = together else { return .None }
+    if !left.is_empty() { return .None }
+    .Some(Wrong {
+        what: "${full} does not accept these options together: ${std.text.join(used, " ")}",
+        real: "Options that go together, one group on each line:\n${std.text.join(groups, "\n")}",
+        limit,
+    })
+}
+
+// PowerShell accepts the start of a name, if only one parameter has it. It looks at the fixed parameters first.
+fn parameter(params: Vec<Parameter>, arg: str) -> Option<u64> {
+    let arg = arg[1..arg.len()].clone().split(":")[0].lower()
+    let exact = params.find_index { p => p.names.any { n => n.lower() == arg } }
+    if exact.is_some() { return exact }
+    for dynamic in [false, true] {
+        let starts: Vec<u64> = []
+        for i in 0..params.len() {
+            if params[i].dynamic == dynamic && (params[i].names.any { n => n.lower().starts_with(arg) }) { starts.push(i) }
+        }
+        if !starts.is_empty() { return if starts.len() == 1 { .Some(starts[0]) } else { .None } }
+    }
+    .None
+}
+
+const ASK_NAMES: str = r#"$ErrorActionPreference='SilentlyContinue'
+foreach ($n in @NAMES@) {
+  $c = Get-Command -Name $n | Select-Object -First 1
+  if ($c.CommandType -eq 'Alias') { $c = Get-Command -Name $c.Definition | Select-Object -First 1 }
+  if (-not $c) { "$n`t?`t" + ((Get-Command -Name "$n*" | Select-Object -First 20 | ForEach-Object Name) -join ' ') }
+  elseif ($c.Parameters -and ($c.CommandType -eq 'Cmdlet' -or $c.CmdletBinding)) { "$n`t+$($c.Name)`t" + (($c.Parameters.Values | ForEach-Object { (@($_.Name) + $_.Aliases + $(if ($_.IsDynamic) { '~' }) + @($_.ParameterSets.Keys | Where-Object { $_ -ne '__AllParameterSets' } | ForEach-Object { '@' + ($_ -replace '[\s,]') })) -join ',' }) -join ' ') }
+  else { "$n`t-`t" }
+}"#
+
+// Asks PowerShell about the names. Get-Command does not run them.
+fn cmdlets(parts: Vec<(str, Vec<str>)>, x: Shell, mut s: Screen) -> Vec<(str, Cmdlet)> needs { Win, Posix, std.os.Libc, std.sys.Process, std.sys.Stdio, std.sys.Signals, std.sys.FsSys } {
+    let names: Vec<str> = []
+    for p in parts {
+        let n = p.0.lower()
+        let simple = true
+        for b in std.bytes.of_str(n) { if !std.text.is_ascii_alnum(b) && !has_byte("-_.", b) { simple = false } }
+        if simple && !one(n, WITH_SUBCOMMANDS) { names.push("'${n}'") }
+    }
+    names.sort()
+    names.dedup()
+    if names.is_empty() { return [] }
+    let c = in_shell(x.path, ASK_NAMES.replace("@NAMES@", std.text.join(names, ",")))
+    read_cmdlets(output(c, 8, mut s) ?? "")
+}
+
+fn read_cmdlets(out: str) -> Vec<(str, Cmdlet)> {
+    let all: Vec<(str, Cmdlet)> = []
+    for line in out.lines() {
+        let cells = line.trim_end().split("\t")
+        if cells.len() < 2 { continue }
+        let rest = std.text.join(cells.slice(2, if cells.len() < 2 { 2 } else { cells.len() }), "\t")
+        let kind = cells[1].clone()
+        if kind == "?" { all.push((cells[0].clone(), .Unknown(rest))) } else if kind == "-" { all.push((cells[0].clone(), .Other)) } else if kind.starts_with("+") {
+            let params = [read_parameter(w) for w in rest.split(" ")]
+            params.retain { p => !p.names.is_empty() }
+            all.push((cells[0].clone(), .Known(kind[1..kind.len()].clone(), params)))
+        }
+    }
+    all
+}
+
+// "Recurse,s,~,@Items": a name, an alias, dynamic, and a set.
+fn read_parameter(text: str) -> Parameter {
+    let p = Parameter {}
+    for w in text.split(",") {
+        if w.starts_with("@") { p.sets.push(w[1..w.len()].clone()) } else if w == "~" { p.dynamic = true } else if !w.is_empty() { p.names.push(w.clone()) }
+    }
+    p
+}
+
+fn help_text(page: Vec<str>, program: str, mut s: Screen) -> Option<str> needs { Win, Posix, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Signals, std.sys.FsSys } {
+    for w in page.slice(1, page.len()) {
+        for b in std.bytes.of_str(w) {
+            if !std.text.is_ascii_alnum(b) && !has_byte("-_", b) { return help_text(page.slice(0, page.len() - 1), program, mut s) }
+        }
+    }
+    let name = page[0].clone()
+    let folder = std.path.parent_in(std.path.host_flavor(), program) catch { _ => return .None }
+    if on_windows() {
+        if name == "git" {
+            if page.len() < 2 { return .None }
+            let up = folder.clone()
+            while true {
+                if get(join(up, "mingw64/share/doc/git-doc/git-${page[1]}.html")) is .Some(html) { return .Some(without_tags(html)) }
+                let next = std.path.parent_in(.Windows, up) catch { _ => return .None }
+                if next == up || next.is_empty() { return .None }
+                up = next.clone()
+            }
+        }
+    } else {
+        let n = page.len()
+        while n > 0 && (page.len() == 1 || n > 1) {
+            let man = std.sys.command("man")
+            man.args = ["-P", "cat", std.text.join(page.slice(0, n), "-")]
+            let env = ["${v.0}=${v.1}" for v in std.sys.Env.vars() if v.0 != "MANWIDTH" && v.0 != "LC_ALL"]
+            env.push("MANWIDTH=1000")
+            env.push("LC_ALL=C")
+            man.env = .Some(env)
+            if output(man, 5, mut s) is .Some(t) { if t.len() > 200 { return .Some(plain_help(t)) } }
+            n -= 1
+        }
+    }
+    // Another program can have the same name, such as find.exe of Windows.
+    let place = folder.replace("\\", "/").lower()
+    // On Arch Linux, /usr/sbin is the same folder as /usr/bin.
+    let real = place.ends_with("/usr/bin") || one(place, ["/bin", "/sbin", "/usr/sbin"]) || on_windows() && place.ends_with("/mingw64/bin") || name == "curl" || name == "rg"
+    if page.len() > 1 || !one(name, HELPFUL) || !real { return .None }
+    let c = std.sys.command(program)
+    c.args = if name == "curl" { ["--help", "all"] } else { ["--help"] }
+    c.cwd = std.sys.Env.var(if on_windows() { "TEMP" } else { "TMPDIR" }) ?? (if on_windows() { "" } else { "/tmp" })
+    if output(c, 5, mut s) is .Some(t) { .Some(plain_help(t)) } else { .None }
+}
+
+fn without_tags(html: str) -> str {
+    let out = ""
+    let pieces = html.split("<")
+    for i in 0..pieces.len() {
+        if i == 0 { out.push(pieces[i]) } else {
+            let at = try { pieces[i].find(">")? + 1 } catch { std.NotFound {} => pieces[i].len() }
+            out.push(pieces[i][at..pieces[i].len()])
+        }
+    }
+    for x in [("&lt;", "<"), ("&gt;", ">"), ("&#8230;", "..."), ("&#8217;", "'"), ("&nbsp;", " "), ("&amp;", "&")] { out = out.replace(x.0, x.1) }
+    out
+}
+
+// A man page can print each bold letter two times, with a backspace between them.
+fn plain_help(text: str) -> str {
+    let out: Vec<std.text.Char> = []
+    let color = false
+    for c in text.chars() {
+        if c == 0x1b { color = true } else if color { color = c != 'm' } else if c == 8 { let _ = try out.pop() } else if c == 0x2010 || c == 0x2011 || c == 0x2212 { out.push(std.text.Char(0x2d)) } else { out.push(c) }
+    }
+    let s = ""
+    for c in out { s.push_scalar(c) }
+    s
+}
+
+struct Help {
+    // Each option, and if a value can follow it.
+    options: Map<str, bool> = Map.new(),
+    // The lines that define an option.
+    lines: str = "",
+}
+
+fn Help.new(text: str) -> Help {
+    let h = Help {}
+    for line in text.lines() {
+        let line = line.trim().replace("--[no-]", "--")
+        if line.starts_with("-") && h.lines.len() < MAX_HELP { h.lines.push("${first_chars(line, 120)}\n") }
+        h.read(line)
+    }
+    h
+}
+
+fn Help.read(mut h: Help, line: str) {
+    let all = std.bytes.of_str(line)
+    let same: Vec<str> = []
+    let before = std.text.Char(32)
+    let i: u64 = 0
+    while i < line.len() {
+        let d = std.text.decode_char(line, i)
+        let start = d.c == '-' && !std.text.is_alphanumeric(before) && before != '-'
+        before = d.c
+        if !start {
+            i += d.len
+            continue
+        }
+        let end = i
+        while end < line.len() && (std.text.is_ascii_alnum(all[end]) || has_byte("-_?@", all[end])) { end += 1 }
+        let name = line[i..end].clone()
+        i = end
+        before = std.text.Char(all[end - 1].to_u32())
+        if name.trim_matches("-").is_empty() { continue }
+        same.push(name)
+        let next = if i < line.len() { all[i] } else { 0u8 }
+        // "-k, --key=NAME": the value belongs to both names.
+        if (next == ',' || next == '|') && line[(i + 1)..line.len()].trim_start().starts_with("-") { continue }
+        let value = has_byte("=[<", next) || next == ' ' && i + 1 < line.len() && !std.text.is_whitespace(std.text.decode_char(line, i + 1).c)
+        for n in same { h.options.insert(n.clone(), (h.options.get(n) ?? false) || value) }
+        same = []
+    }
+}
+
+fn Help.starts(h: Help, name: str) -> bool {
+    for o in h.options.entries() { if o.0.starts_with("--${name}") { return true } }
+    false
+}
+
+fn Help.has(h: Help, arg: str, only_words: bool) -> bool {
+    let name = arg.split("=")[0].clone()
+    // With so few options, the text is not a real list.
+    if h.options.len() < 3 || h.options.contains(name) || one(name, ["--help", "--version", "-h"]) { return true }
+    // GNU programs and git accept the start of a long option.
+    if name.starts_with("--") { return h.starts(name[2..name.len()]) || name.starts_with("--no-") && h.starts(name[5..name.len()]) }
+    if only_words { return false }
+    // "-la" is "-l -a", and "-ofile" is "-o file".
+    for c in arg[1..arg.len()].chars() {
+        let letter = "-"
+        letter.push_scalar(c)
+        let value = h.options.get(letter) catch { _ => return false }
+        if value { return true }
+    }
+    true
+}

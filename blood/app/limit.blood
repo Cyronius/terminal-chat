@@ -1,0 +1,394 @@
+// What a model may write as a command: a grammar for llama.cpp, or patterns for gufo. The same as src/limit.rs, 2026-12-30.
+namespace app
+
+// A small model can think aloud in a command without end.
+const MAX_WORDS: u64 = 60
+const MAX_PARTS: u64 = 9
+// More are too large for one pattern in gufo 0.45.
+const MAX_NAMES: u64 = 250
+
+const KEYWORDS: [str; 13] = ["if", "then", "elif", "else", "fi", "for", "while", "until", "do", "done", "case", "esac", "[["]
+const POWERSHELL_KEYWORDS: [str; 9] = ["if", "foreach", "for", "while", "do", "switch", "try", "return", "function"]
+
+// The real options of one program, after `check` found a wrong one.
+@derive(Eq, Show)
+pub struct Options {
+    // "du", or "git" and "log".
+    pub program: Vec<str>,
+    // Other names of the same program, such as "ls" for Get-ChildItem.
+    pub also: Option<str> = .None,
+    pub kind: Kinds,
+}
+
+@derive(Eq, Show)
+pub enum Kinds {
+    // Each option, and if a value can follow it. `single` programs such as find do not join letters.
+    Unix { options: Vec<(str, bool)>, single: bool, others: bool },
+    // One list for each parameter set, because only these go together.
+    PowerShell(Vec<Vec<str>>),
+}
+
+// What the model may write. It becomes a grammar for llama.cpp or a pattern for gufo.
+enum E {
+    Lit(str),
+    // The inside of [...], with the same escapes in both formats.
+    Class(str),
+    Seq(Vec<E>),
+    Or(Vec<E>),
+    // The list has one part.
+    Many(Vec<E>),
+    // At most this many times. A pattern has no limit, because the copies make it too large.
+    UpTo(u64, Vec<E>),
+    // Text in brackets, with more brackets in it.
+    Group,
+    // All arguments of a program. The first is exact, and the second is a short form for a pattern.
+    Words(Vec<E>),
+}
+
+fn lit(s: str) -> E { E.Lit(s.clone()) }
+fn class(s: str) -> E { E.Class(s.clone()) }
+fn many(move e: E) -> E { E.Many([move e]) }
+fn maybe(move e: E) -> E { E.UpTo(1, [move e]) }
+fn up_to(n: u64, move e: E) -> E { E.UpTo(n, [move e]) }
+
+@derive(Copy)
+struct Shape {
+    shell: Kind,
+    // PowerShell 5.1 has no && and ||.
+    chain: bool,
+}
+
+fn Shape.power(s: Shape) -> bool { s.shell is .PowerShell }
+
+// A letter that has no special meaning, without `not`.
+fn Shape.plain(s: Shape, not: str) -> E {
+    let more = if s.power() { "" } else { "\\\\" }
+    class("^'\"`\\n(){} #$$|&;<>${more}${not}")
+}
+
+fn Shape.quoted(s: Shape) -> E {
+    let inner = if s.power() { "^\"`\\n" } else { "^\"\\\\\\n" }
+    let escape = if s.power() { "`" } else { "\\" }
+    let double = E.Seq([lit("\""), many(E.Or([class(inner), E.Seq([lit(escape), class("^\\n")])])), lit("\"")])
+    E.Or([E.Seq([lit("'"), many(class("^'\\n")), lit("'")]), move double])
+}
+
+fn Shape.escape(s: Shape) -> E { E.Seq([lit(if s.power() { "`" } else { "\\" }), class("^\\n")]) }
+
+fn Shape.piece(s: Shape, not: str) -> E {
+    let dollar = E.Seq([lit("$$"), E.Or([class("^ \\n'\"`(){}|&;<>"), E.Group])])
+    // "</" is not possible, because small models end a command with "</think>".
+    let from = E.Seq([lit("<"), E.Or([s.plain("/"), lit("<"), lit("$$"), s.quoted(), E.Group])])
+    let redirect = E.Or([E.Seq([lit(">&"), class("0-9")]), lit("&>"), lit(">"), move from])
+    E.Or([s.plain(not), move dollar, s.escape(), s.quoted(), E.Group, move redirect])
+}
+
+fn Shape.word(s: Shape) -> E { E.Or([E.Seq([s.piece(""), s.rest()]), lit("<")]) }
+
+fn Shape.rest(s: Shape) -> E { many(s.piece("")) }
+
+fn Shape.words(s: Shape) -> E {
+    let short = maybe(E.Seq([lit(" "), many(E.Or([lit(" "), lit("< "), s.piece("")]))]))
+    E.Words([up_to(MAX_WORDS, E.Seq([lit(" "), s.word()])), move short])
+}
+
+// A word that is not an option.
+fn Shape.value(s: Shape) -> E { E.Seq([s.piece("-"), s.rest()]) }
+
+fn negative() -> E { E.Seq([lit("-"), class("0-9"), many(class("0-9."))]) }
+
+fn Shape.options(s: Shape, kind: Kinds) -> E {
+    match kind {
+        .PowerShell(sets) => {
+            let all: Vec<E> = []
+            for names in sets {
+                let named = E.Seq([lit("-"), one_of(names), maybe(E.Seq([lit(":"), s.rest()]))])
+                all.push(up_to(MAX_WORDS, E.Seq([lit(" "), E.Or([s.value(), move named, negative()])])))
+            }
+            E.Or(move all)
+        }
+        .Unix { options, single, others } => {
+            let long: Vec<str> = []
+            let alone = ""
+            let with = ""
+            for o in options {
+                if single || o.0.len() != 2 { long.push(o.0.clone()) } else if o.1 { with.push(escaped(o.0[1..2])) } else { alone.push(escaped(o.0[1..2])) }
+            }
+            let all: Vec<E> = [negative()]
+            if !long.is_empty() { all.push(E.Seq([one_of(long), maybe(E.Seq([lit("="), s.rest()]))])) }
+            if !alone.is_empty() {
+                let last = if with.is_empty() { class(alone) } else { E.Or([class(alone), E.Seq([class(with), s.rest()])]) }
+                all.push(E.Seq([lit("-"), many(class(alone)), move last]))
+            } else if !with.is_empty() {
+                all.push(E.Seq([lit("-"), class(with), s.rest()]))
+            }
+            if !others { all.push(s.value()) }
+            let end: Vec<E> = [E.Seq([lit(" --"), s.words()])]
+            // The first other word is a program with its own options.
+            if others { end.push(E.Seq([lit(" "), s.value(), s.words()])) }
+            if single { end.push(E.Seq([lit(" -exec"), s.words()])) }
+            E.Seq([up_to(MAX_WORDS, E.Seq([lit(" "), E.Or(move all)])), maybe(E.Or(move end))])
+        }
+    }
+}
+
+// Each way to start one program, with at most `most` names together. `names` are in order.
+fn Shape.statements(s: Shape, names: Vec<str>, limit: Option<Options>, most: u64) -> Vec<E> {
+    let free: Vec<str> = []
+    for n in names {
+        let taken = if limit is .Some(l) { l.program[0].ascii_lower_str() == n.ascii_lower_str() || l.also is .Some(a) && a.ascii_lower_str() == n.ascii_lower_str() } else { false }
+        if !taken { free.push(n.clone()) }
+    }
+    let all: Vec<E> = []
+    let at: u64 = 0
+    while at < free.len() {
+        let end = if free.len() - at > most { at + most } else { free.len() }
+        all.push(E.Seq([one_of(free.slice(at, end)), s.words()]))
+        at = end
+    }
+    if limit is .Some(l) {
+        let options = s.options(l.kind)
+        if l.program.len() > 1 {
+            let other = E.Seq([other_than(l.program[1]), s.words()])
+            all.push(E.Seq([lit("${l.program[0]} "), E.Or([E.Seq([lit(l.program[1]), move options]), move other])]))
+        } else {
+            let own = l.program.clone()
+            if l.also is .Some(a) { own.push(a.clone()) }
+            all.push(E.Seq([one_of(own), move options]))
+        }
+    }
+    let start = E.Or([E.Seq([lit("."), many(s.plain("/"))]), lit("~"), lit("")])
+    let other: Vec<E> = [E.Seq([move start, lit("/"), s.word()])]
+    if s.power() {
+        other.push(E.Seq([class(".~A-Za-z"), maybe(class(":.")), lit("\\"), s.word()]))
+        other.push(E.Seq([lit("& "), s.word()]))
+        // "(Get-Item a).Length" and "$x = 5"
+        other.push(E.Seq([E.Or([E.Group, s.quoted(), E.Seq([lit("$$"), class("A-Za-z_")]), lit("[")]), s.rest()]))
+    } else {
+        other.push(E.Group)
+    }
+    all.push(E.Seq([E.Or(move other), s.words()]))
+    if s.power() { return all }
+    let out: Vec<E> = []
+    for e in move all {
+        let set = up_to(3, E.Seq([class("A-Z_"), up_to(30, class("A-Z0-9_")), lit("="), s.rest(), lit(" ")]))
+        out.push(E.Seq([move set, move e]))
+    }
+    out
+}
+
+fn Shape.between(s: Shape) -> E {
+    let all: Vec<E> = [lit("|"), lit(";")]
+    if s.chain {
+        all.push(lit("&&"))
+        all.push(lit("||"))
+    }
+    E.Seq([E.Or(move all), lit(" ")])
+}
+
+// Every word with these letters, but not this one.
+fn other_than(word: str) -> E {
+    let all: Vec<E> = []
+    let at: u64 = 0
+    while at < word.len() {
+        let n = std.text.decode_char(word, at).len
+        all.push(E.Seq([lit(word[0..at].clone()), class("^ \\n'\"`(){}|&;<>#$$${escaped(word[at..(at + n)])}"), many(class("^ \\n'\"`(){}|&;<>#$$"))]))
+        if at > 0 { all.push(lit(word[0..at].clone())) }
+        at += n
+    }
+    all.push(E.Seq([lit(word), class("a-zA-Z0-9-"), many(class("a-zA-Z0-9-"))]))
+    E.Or(move all)
+}
+
+// Names with the same start share it, so that the engine follows only a few of them at a time.
+fn one_of(names: Vec<str>) -> E {
+    let all = names.clone()
+    all.sort()
+    all.dedup()
+    name_tree(all)
+}
+
+fn name_tree(names: Vec<str>) -> E {
+    let all: Vec<E> = []
+    let i: u64 = 0
+    while i < names.len() {
+        if names[i].is_empty() {
+            i += 1
+            continue
+        }
+        let first = names[i][0..std.text.decode_char(names[i], 0).len].clone()
+        let end = i + 1
+        while end < names.len() && names[end].starts_with(first) { end += 1 }
+        let last = names[end - 1].clone()
+        let same = last.floor_char_boundary(std.bytes.common_prefix_len(names[i], last))
+        if end - i == 1 { all.push(lit(names[i])) } else {
+            let rest = [n[same..n.len()].clone() for n in names.slice(i, end)]
+            all.push(E.Seq([lit(last[0..same].clone()), name_tree(rest)]))
+        }
+        i = end
+    }
+    let whole = if all.len() == 1 { all.pop() ?? E.Group } else { E.Or(move all) }
+    if !names.is_empty() && names[0].is_empty() { maybe(move whole) } else { whole }
+}
+
+// For the inside of [...]. Both formats know \x2D, but not all of the shorter escapes.
+fn escaped(s: str) -> str {
+    let out = ""
+    for c in s.chars() {
+        if c >= '0' && c <= '9' || c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' { out.push_scalar(c) } else {
+            let hex = std.text.fmt_hex_u64_upper(c.to_u64(), 2)
+            out.push("\\x${hex}")
+        }
+    }
+    out
+}
+
+// llama.cpp counts the copies of a repeated part, so that part becomes a rule in `rules`.
+fn grammar(e: E, mut rules: Vec<str>) -> str {
+    match e {
+        .Seq(all) => std.text.join([grammar(x, mut rules) for x in all], " "),
+        .Or(all) => "(${std.text.join([grammar(x, mut rules) for x in all], " | ")})",
+        .Many(x) => "(${grammar(x[0], mut rules)})*",
+        .UpTo(n, x) => {
+            let rule = grammar(x[0], mut rules)
+            if n == 1 { return "(${rule})?" }
+            let at = rules.find_index { r => r == rule } ?? rules.len()
+            if at == rules.len() { rules.push(rule) }
+            "r${at}{0,${n}}"
+        }
+        .Lit(s) => {
+            let safe = s.replace("\\", "\\\\").replace("\"", "\\\"")
+            "\"${safe}\""
+        }
+        .Class(c) => "[${c}]",
+        .Group => "group",
+        .Words(x) => grammar(x[0], mut rules),
+    }
+}
+
+fn pattern(e: E) -> str {
+    match e {
+        .Seq(all) => std.text.join([pattern(x) for x in all], ""),
+        .Or(all) => "(?:${std.text.join([pattern(x) for x in all], "|")})",
+        .UpTo(n, x) => if n == 1 { "(?:${pattern(x[0])})?" } else { "(?:${pattern(x[0])})*" },
+        .Many(x) => "(?:${pattern(x[0])})*",
+        .Lit(s) => {
+            let out = ""
+            for c in s.chars() {
+                if c < 128 && has_byte("\\.+*?()|[]{}^$$", c.to_u8()) { out.push("\\") }
+                out.push_scalar(c)
+            }
+            out
+        }
+        .Class(c) => "[${c}]",
+        .Words(x) => pattern(x[1]),
+        // A pattern cannot follow every depth. `check` looks at the brackets again.
+        .Group => r"(?:\((?:[^()\n]|\([^()\n]*\))*\)|\{(?:[^{}\n]|\{[^{}\n]*\})*\})",
+    }
+}
+
+fn shape(shell: Kind, old_powershell: bool) -> Shape { Shape { shell, chain: !(shell is .PowerShell) || !old_powershell } }
+
+// For llama.cpp: text, then perhaps one command that starts only programs of this computer.
+// The second answer has no text, because a small model thinks aloud there.
+fn for_answer(s: Shape, names: Vec<str>, limit: Option<Options>, second: bool) -> str {
+    let root = if second { "\"$$ \" command | \"No command.\"" } else { "think? line (\"\\n\" line)* (\"\\n$$ \" command)?" }
+    let out = "root ::= ${root}\ncommand ::= statement (\" \"? between statement){0,${MAX_PARTS}}\n"
+    out.push(r#"think ::= "<think>" ([^<] | "<" [^/])* "</think>" "\n"*
+line ::= ([^$\n] [^\n]*)?
+group ::= "(" " "? (inner " "?)* ")" | "{" " "? (inner " "?)* "}"
+"#)
+    let rules: Vec<str> = []
+    // In brackets, "|" and ";" can stand anywhere.
+    let inner = grammar(E.Or([s.piece(""), class("|&;")]), mut rules)
+    let between = grammar(s.between(), mut rules)
+    let statement = grammar(E.Or(s.statements(names, limit, 1_000_000)), mut rules)
+    out.push("inner ::= ${inner}\nbetween ::= ${between}\nstatement ::= ${statement}\n")
+    for i in 0..rules.len() { out.push("r${i} ::= ${rules[i]}\n") }
+    out
+}
+
+fn any_of(s: Shape, names: Vec<str>, limit: Option<Options>, before: str) -> str {
+    let all: Vec<str> = []
+    for e in s.statements(names, limit, MAX_NAMES) {
+        let whole = "^${before}${pattern(e)}$$"
+        all.push("{\"type\":\"string\",\"pattern\":${json(whole)}}")
+    }
+    "{\"anyOf\":[${std.text.join(all, ",")}]}"
+}
+
+// For gufo, which accepts a pattern of 16,384 bytes: one text for each program.
+fn for_parts(s: Shape, names: Vec<str>, limit: Option<Options>) -> str {
+    let then = "{\"type\":\"array\",\"items\":${any_of(s, names, limit, pattern(s.between()))},\"maxItems\":${MAX_PARTS}}"
+    "{\"type\":\"object\",\"properties\":{\"command\":${any_of(s, names, limit, "")},\"then\":${then}},\"required\":[\"command\",\"then\"],\"additionalProperties\":false}"
+}
+
+// Every program, built-in and alias that the shell can start, in order.
+fn all_names(shell: Kind, session: Option<str>) -> Vec<str> needs { Win, Posix, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let all = programs(shell, std.sys.Env.var("PATH") ?? "")
+    if shell is .PowerShell {
+        for n in powershell_names(session) { all.push(n.clone()) }
+        for n in POWERSHELL_KEYWORDS { all.push(n.clone()) }
+    } else {
+        for n in built_in() { all.push(n.clone()) }
+        for n in KEYWORDS { all.push(n.clone()) }
+    }
+    for n in own_names(session) { all.push(n.clone()) }
+    all.retain { n => is_name(n) }
+    all.sort()
+    all.dedup()
+    all
+}
+
+fn is_name(n: str) -> bool {
+    if n.is_empty() || n.len() >= 64 || n.starts_with("-") || n.starts_with("_") { return false }
+    for b in std.bytes.of_str(n) {
+        if !(b >= '0' && b <= '9' || b >= 'A' && b <= 'Z' || b >= 'a' && b <= 'z' || has_byte("._+-%?[:", b)) { return false }
+    }
+    true
+}
+
+fn programs(shell: Kind, path: str) -> Vec<str> needs { std.sys.Fs } {
+    let folders = std.path.split_paths(path)
+    folders.sort()
+    folders.dedup()
+    let all: Vec<str> = []
+    for f in folders {
+        let found: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try std.sys.Fs.list(f)
+        if found is .Ok(list) {
+            for e in list {
+                if !can_start(f, e) { continue }
+                if start_name(e.name, shell) is .Some(n) { all.push(n) }
+            }
+        }
+    }
+    all.sort()
+    all.dedup()
+    all
+}
+
+fn can_start(folder: str, e: std.sys.DirEntry) -> bool needs { std.sys.Fs } {
+    if on_windows() { return true }
+    try {
+        let file = join(folder, e.name)
+        let s = std.sys.Fs.stat(file)?
+        if s.kind is .Symlink { s = std.sys.Fs.stat(std.sys.Fs.resolve(file)?)? }
+        s.kind is .File && s.mode & 0x49 != 0
+    } catch { std.sys.IoError { .. } => false }
+}
+
+// PowerShell finds "npm.cmd" as npm. Git Bash needs the complete name, but it can start a script without an ending.
+fn start_name(file: str, shell: Kind) -> Option<str> {
+    if !on_windows() { return .Some(file.clone()) }
+    let power = shell is .PowerShell
+    let dot = try { file.rfind(".")? } catch { std.NotFound {} => file.len() }
+    let stem = file[0..dot].clone()
+    let end = if dot == file.len() { "" } else { file[(dot + 1)..file.len()].lower() }
+    match end {
+        "exe" | "com" => .Some(stem),
+        "cmd" | "bat" => .Some(if power { stem } else { file.clone() }),
+        "ps1" => if power { .Some(stem) } else { .None },
+        "" | "sh" | "py" | "pl" => if power { .None } else { .Some(file.clone()) },
+        _ => .None,
+    }
+}

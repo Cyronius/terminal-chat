@@ -1,0 +1,5 @@
+Package {
+    name: "core"
+    caps: []
+    test_deps: [Dep { name: "vt", source: .Blood }]
+}

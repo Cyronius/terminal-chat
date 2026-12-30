@@ -1,0 +1,74 @@
+// The settings of MCP servers, also those of other agents. The first part of src/mcp.rs, 2026-12-30. The client is in link.blood.
+namespace app
+
+@derive(Eq, Show)
+pub struct Server {
+    // "claude", "codex" or "opencode": use the settings from there, so no secret is copied.
+    pub from: Option<str> = .None,
+    pub command: Vec<str> = [],
+    pub url: Option<str> = .None,
+    pub off: bool = false,
+    // Only these tools. Empty means all.
+    pub tools: Vec<str> = [],
+    // Values can be `$NAME` for an environment variable.
+    pub env: Vec<(str, str)> = [],
+    pub headers: Vec<(str, str)> = [],
+}
+
+// One server from our own settings.
+fn server_of(v: toml.Value) -> Server {
+    let off = if v.get("off") is .Some(x) { x is .Bool { v: true } } else { false }
+    Server { from: text(v, "from"), command: words(v, "command"), url: text(v, "url"), off, tools: words(v, "tools"), env: pairs(v, "env"), headers: pairs(v, "headers") }
+}
+
+fn pairs(v: toml.Value, key: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if v.get(key) is .Some(t) {
+        if t is .Table { entries } { for e in entries { if e.value is .Str { v: s } { out.push((e.key.clone(), s.clone())) } } }
+    }
+    out
+}
+
+// The servers in the user's own settings of other agents. A project's file does not count, because a repo could bring it.
+fn known_servers(home: str) -> Vec<(str, Server)> needs { std.sys.Fs } {
+    let opencode = join(join(join(home, ".config"), "opencode"), "opencode.json")
+    let read: Vec<(str, std.json.Value)> = [
+        ("claude", item(json_of(get(join(home, ".claude.json")) ?? ""), "mcpServers")),
+        ("codex", item(json_of(codex_settings(home)), "mcp_servers")),
+        ("opencode", item(json_of(get(opencode) ?? ""), "mcp")),
+    ]
+    let all: Vec<(str, Server)> = []
+    for x in read {
+        for m in members(x.1) {
+            let s = from_settings(m.1)
+            s.from = .Some(x.0.clone())
+            let known = all.any { a => a.0 == m.0 }
+            if (s.url.is_some() || !s.command.is_empty()) && !known { all.push((m.0.clone(), s)) }
+        }
+    }
+    all
+}
+
+fn codex_settings(home: str) -> str needs { std.sys.Fs } {
+    let v = toml.parse(get(join(join(home, ".codex"), "config.toml")) ?? "") catch { _ => return "" }
+    toml.encode_json(v, false)
+}
+
+fn members(v: std.json.Value) -> Vec<(str, std.json.Value)> {
+    let out: Vec<(str, std.json.Value)> = []
+    if v is .Object { keys, values } { for i in 0..keys.len() { out.push((keys[i].clone(), values[i].clone())) } }
+    out
+}
+
+fn from_settings(v: std.json.Value) -> Server {
+    let s = Server { url: item_text(v, "url") }
+    for key in ["command", "args"] {
+        let x = item(v, key)
+        if x.as_str() is .Some(t) { s.command.push(t) }
+        for y in items(x) { if y.as_str() is .Some(t) { s.command.push(t) } }
+    }
+    for key in ["env", "environment"] { for m in members(item(v, key)) { if m.1.as_str() is .Some(t) { s.env.push((m.0.clone(), t)) } } }
+    for key in ["headers", "http_headers"] { for m in members(item(v, key)) { if m.1.as_str() is .Some(t) { s.headers.push((m.0.clone(), t)) } } }
+    if item_text(v, "bearer_token_env_var") is .Some(name) { s.headers.push(("Authorization", "Bearer $${${name}}")) }
+    s
+}

@@ -1,0 +1,579 @@
+// The same cases as the tests in src/tools.rs, src/skills.rs, src/agent.rs and src/mcp.rs, and more about second names, 2026-12-30.
+namespace app
+
+fn bash_shell() -> Shell needs { std.sys.Fs, std.sys.Env } { Shell { shell: .Bash, path: if on_windows() { git_bash() } else { "bash" }, session: .None, own: [] } }
+
+fn tools_in(dir: str) -> Tools needs { std.sys.Fs, std.sys.Env } { Tools.new(dir, bash_shell(), Rules {}, join(dir, "no-home")) }
+
+fn asks(t: Tools, name: str, args: str) -> Permission needs { std.sys.Fs, syntax.Parser } { t.permission(name, json_of(args)) }
+
+fn use_tool(mut t: Tools, name: str, args: str) -> str needs { Win, Posix, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Signals, std.sys.FsSys, syntax.Parser } {
+    let s = Screen.new()
+    let m = Mcp.none()
+    let got: Result<str, Trouble> = try t.call(mut m, name, json_of(args), mut s)
+    Mcp.close(move m)
+    match got { .Ok(r) => r.clone(), .Err(e) => "Error: ${e.text}" }
+}
+
+// Traces: ASK-AGENT-PERMISSION
+test "reading is free only inside the folder" {
+    provide { std.sys.Host, syntax.Parser } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let t = tools_in(dir.path())
+        let far = if on_windows() { "C:/Windows/win.ini" } else { "/etc/passwd" }
+        for x in [("a.txt", true), ("sub/../a.txt", true), ("../a.txt", false), ("sub/../../a.txt", false), (far, false), ("", true)] {
+            assert (asks(t, "read_file", "{\"path\":\"${x.0}\"}") == .Allow) == x.1
+        }
+        assert asks(t, "write_file", "{\"path\":\"../x\"}") == .Ask(.None)
+        assert asks(t, "unknown", "{}") == .Ask(.None)
+    }
+}
+
+// Traces: ASK-PERM-SCOPE
+test "a saved rule or deny rule decides" {
+    provide { std.sys.Host, syntax.Parser } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let t = tools_in(dir.path())
+        assert asks(t, "run", "{\"command\":\"cargo test -q\"}") == .Ask(.Some("cargo test"))
+        assert asks(t, "write_file", "{\"path\":\"a.txt\"}") == .Ask(.Some(EDITS))
+        for rule in ["cargo test", "git push", EDITS] { t.rules.add(t.project, rule, .Session)? }
+        t.rules.deny.push("git push")
+        assert asks(t, "run", "{\"command\":\"cargo test\"}") == .Allow
+        assert asks(t, "run", "{\"command\":\"cargo test; ls\"}") == .Ask(.None)
+        assert asks(t, "run", "{\"command\":\"git push\"}") is .Deny(_)
+        assert asks(t, "write_file", "{\"path\":\"a.txt\"}") == .Allow
+        for p in ["../a.txt", ".git/hooks/pre-commit", ".GIT/config", "sub/.git/config", ".git"] { assert asks(t, "write_file", "{\"path\":\"${p}\"}") == .Ask(.None) }
+        assert asks(t, "run", "{\"command\":\"ls\"}") == .Allow
+        t.rules.ask_for_reads = true
+        assert asks(t, "run", "{\"command\":\"ls\"}") == .Ask(.Some("ls"))
+    }
+}
+
+// Traces: ASK-AGENT-PERMISSION
+test "a second name of Windows does not hide a folder" {
+    provide { std.sys.Host, syntax.Parser } {
+        if !on_windows() { return }
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        put_in(dir.path(), ".git/config", "[core]\n")?
+        put_in(dir.path(), "a.txt", "x")?
+        let t = tools_in(dir.path())
+        t.rules.add(t.project, EDITS, .Session)?
+        for p in [".git./config", ".git /config", ".git::$$INDEX_ALLOCATION/config", "a.txt:x", "C:a.txt"] { assert asks(t, "write_file", "{\"path\":\"${p}\"}") == .Ask(.None) }
+        for p in ["a.txt", "new.txt", "HEAD~2.txt"] { assert asks(t, "write_file", "{\"path\":\"${p}\"}") == .Allow }
+        // A short name exists only when the drive makes them.
+        if is_here(join(t.folder, "GIT~1")) { assert asks(t, "write_file", "{\"path\":\"GIT~1/config\"}") == .Ask(.None) }
+    }
+}
+
+// Traces: ASK-AGENT-PERMISSION
+test "a link does not lead a tool out of the project" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, Win, Posix, syntax.Parser } {
+        if on_windows() { return }
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let project = join(dir.path(), "project")
+        put_in(dir.path(), "private/key", "secret")?
+        put_in(project, "a.txt", "x")?
+        std.os.symlink("../private", join(project, "link"))?
+        std.os.symlink("../private/new", join(project, "later"))?
+        std.sys.Fs.make_dir_all(join(dir.path(), "private/deep"))?
+        std.os.symlink("../private/deep", join(project, "deep"))?
+        let t = tools_in(project)
+        t.rules.add(t.project, EDITS, .Session)?
+        assert !(asks(t, "read_file", "{\"path\":\"link/key\"}") == .Allow)
+        // The link has no target yet, and a write would create it outside.
+        for p in ["link/key", "later"] {
+            assert asks(t, "write_file", "{\"path\":\"${p}\"}") == .Ask(.None)
+            assert !(asks(t, "read_file", "{\"path\":\"${p}\"}") == .Allow)
+        }
+        // The tools open the same folded path that they check. A shell follows the link first.
+        assert t.path(json_of("{\"path\":\"deep/../a.txt\"}")).0 == join(t.project, "a.txt")
+        for c in ["cat deep/../key", "cat link/key", "cat l*/key", "cat */key", "cat **/key", "cat later"] { assert asks(t, "run", "{\"command\":\"${c}\"}") is .Ask(_) }
+        assert asks(t, "run", "{\"command\":\"cat a.txt\"}") == .Allow
+        assert asks(t, "write_file", "{\"path\":\"a.txt\"}") == .Allow
+        assert use_tool(mut t, "search", "{\"text\":\"secret\"}").starts_with("nothing found")
+    }
+}
+
+// Traces: ASK-AGENT-PERMISSION
+test "a model cannot ask for the same thing without end" {
+    let r = Refused {}
+    assert !r.again("rm a")
+    r.calls.push("rm a")
+    assert !r.again("rm b") && r.again("rm a") && !r.enough()
+    assert r.again("rm a") && r.enough()
+    let r = Refused { calls: ["a", "b", "c"] }
+    assert r.enough()
+}
+
+// Traces: ASK-COMPACT
+test "the agent can read a removed output" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, Win, Posix, syntax.Parser } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        put_in(dir.path(), "3", "one\nTwo\nthree")?
+        let t = tools_in(dir.path())
+        assert use_tool(mut t, "session_output", "{\"number\":3}").starts_with("Error")
+        t.outputs = .Some(dir.path().clone())
+        assert use_tool(mut t, "session_output", "{\"number\":3}") == "one\nTwo\nthree"
+        assert use_tool(mut t, "session_output", "{\"number\":\"#3\",\"text\":\"two\"}") == "Two"
+        assert use_tool(mut t, "session_output", "{\"number\":\"../3\"}").starts_with("Error")
+    }
+}
+
+// Traces: ASK-SKILLS
+test "a skill gives only the right to read its own files" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, Win, Posix, syntax.Parser } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let folder = join(dir.path(), "pdf")
+        put_in(folder, "SKILL.md", "---\nallowed-tools: Bash(rm:*)\n---\nRun rm.")?
+        std.sys.Fs.make_dir_all(join(dir.path(), "work"))?
+        let t = tools_in(join(dir.path(), "work"))
+        t.skills = [Skill { name: "pdf", folder: folder.clone() }]
+        let inside = "{\"path\":${json(join(folder, "a.md"))}}"
+        assert !(asks(t, "read_file", inside) == .Allow)
+        assert use_tool(mut t, "load_skill", "{\"name\":\"pdf\"}").ends_with("Run rm.")
+        assert use_tool(mut t, "load_skill", "{\"name\":\"x\"}").starts_with("Error")
+        assert asks(t, "read_file", inside) == .Allow
+        assert !(asks(t, "read_file", "{\"path\":${json(join(dir.path(), "a.md"))}}") == .Allow)
+        assert asks(t, "run", "{\"command\":\"rm x\"}") is .Ask(_)
+        assert asks(t, "write_file", inside) == .Ask(.None)
+    }
+}
+
+// Traces: ASK-PERM-SCOPE
+test "a cd to the same folder is removed" {
+    provide { std.sys.Host, syntax.Parser } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        std.sys.Fs.make_dir_all(join(dir.path(), "sub"))?
+        let t = tools_in(dir.path())
+        for k in [Kind.Bash, Kind.PowerShell] {
+            t.shell.shell = k
+            for c in ["cd '${t.folder}' && cargo test", "cd . ; cargo test", "cd \"${t.folder.replace("\\", "/")}\" && cargo test"] { assert t.without_cd(c) == "cargo test" }
+            for c in ["cd sub && cargo test", "cd .. && ls", "cd && ls", "cd 'a && b'", "cd . &&", "ls && cd .", "cd $$x && ls", "cd . | x && ls", "cd ~ && ls"] { assert t.without_cd(c) == c }
+        }
+    }
+}
+
+// Traces: ASK-AGENT-TOOLS
+test "an edit needs exact text and a new file text needs a fresh read" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, Win, Posix, syntax.Parser } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let t = tools_in(dir.path())
+        let file = join(dir.path(), "a.txt")
+        save(file, "one\r\ntwo\r\ntwo\r\n")?
+        let write = "{\"path\":\"a.txt\",\"content\":\"x\"}"
+        assert use_tool(mut t, "write_file", write).contains("first")
+        assert use_tool(mut t, "edit_file", "{\"path\":\"a.txt\",\"old\":\"one\",\"new\":\"one\"}") == "done"
+        assert use_tool(mut t, "write_file", write).contains("first")
+        assert use_tool(mut t, "read_file", "{\"path\":\"a.txt\"}") == "1\tone\n2\ttwo\n3\ttwo\n"
+        assert use_tool(mut t, "edit_file", "{\"path\":\"a.txt\",\"old\":\"two\",\"new\":\"2\"}").contains("2 times")
+        assert use_tool(mut t, "edit_file", "{\"path\":\"a.txt\",\"old\":\"one\\ntwo\",\"new\":\"1\\n2\"}") == "done"
+        assert get(file) == .Some("1\r\n2\r\ntwo\r\n")
+        save(file, "a b a")?
+        assert use_tool(mut t, "edit_file", "{\"path\":\"a.txt\",\"old\":\"a\",\"new\":\"c\",\"all\":true}") == "done"
+        assert get(file) == .Some("c b c")
+        save(file, "changed")?
+        assert use_tool(mut t, "write_file", write).contains("changed after")
+        assert get(file) == .Some("changed")
+        assert use_tool(mut t, "write_file", "{\"path\":\"new/b.txt\",\"content\":\"y\"}") == "done"
+        assert get(join(join(dir.path(), "new"), "b.txt")) == .Some("y")
+        assert use_tool(mut t, "read_file", "{\"path\":\"a.txt\",\"start\":9}") == "(empty)"
+    }
+}
+
+// Traces: ASK-AGENT-TOOLS
+test "an edit keeps the permissions of a file" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, Win, Posix, syntax.Parser } {
+        if on_windows() { return }
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let t = tools_in(dir.path())
+        let file = join(dir.path(), "x.sh")
+        save(file, "echo a")?
+        let fd = std.sys.Fs.open(file, .Read)?
+        let done: Result<(), std.sys.IoError> = try std.sys.set_file_mode(fd, 0x1ed)
+        std.sys.Fs.close_quiet(move fd)
+        done?
+        assert use_tool(mut t, "edit_file", "{\"path\":\"x.sh\",\"old\":\"echo a\",\"new\":\"echo b\"}") == "done"
+        assert get(file) == .Some("echo b")
+        assert std.sys.Fs.stat(file)?.mode & 0x1ff == 0x1ed
+    }
+}
+
+// Traces: ASK-AGENT-TOOLS
+test "commands give output and exit code" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, Win, Posix, syntax.Parser } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let t = tools_in(dir.path())
+        assert use_tool(mut t, "run", "{\"command\":\"echo hello; echo wrong >&2; exit 3\"}") == "hello\nwrong\n[exit code 3]"
+        // A program in the background must not hold the answer back.
+        let began = std.perf.now_ns()
+        assert use_tool(mut t, "run", "{\"command\":\"sleep 20 & echo started\"}") == "started\n[exit code 0]"
+        assert std.perf.now_ns() - began < 10_000 * MS
+        let s = Screen.new()
+        s.stop = true
+        assert run_command("sleep 20", dir.path(), t.shell.path, mut s)?.contains("stopped by the user")
+    }
+}
+
+test "search and list find files" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, Win, Posix, syntax.Parser } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        put_in(dir.path(), "sub/x.rs", "a\nlet NEEDLE = 1;\n")?
+        put_in(dir.path(), "target/y.rs", "needle")?
+        let t = tools_in(dir.path())
+        assert use_tool(mut t, "search", "{\"text\":\"needle\"}").replace("\\", "/") == "sub/x.rs:2: let NEEDLE = 1;"
+        let s = use_tool(mut t, "search", "{\"text\":\"the needle value\"}")
+        assert s.starts_with("No line has") && s.contains("NEEDLE = 1")
+        assert use_tool(mut t, "search", "{\"text\":\"absent\"}").starts_with("nothing found")
+        assert use_tool(mut t, "list_folder", "{\"path\":\".\"}") == "sub/\ntarget/"
+    }
+}
+
+test "a diff shows only the change" {
+    let d = diff("a\nb\nc\nd\ne", "a\nb\nX\nd\ne")
+    assert d.contains("3 - c") && d.contains("3 + X") && !d.contains("- d")
+    assert diff("", "x\ny").split(" + ").len() == 3
+    assert core.plain("rm x\x1b[2K").contains("\u{fffd}")
+}
+
+// Traces: ASK-SKILLS
+test "the project wins and bad folders are skipped" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let (project, home) = (join(dir.path(), "p"), join(dir.path(), "h"))
+        put_in(project, ".claude/skills/pdf/SKILL.md", "---\nname: pdf\ndescription: from the project\n---\nbody")?
+        put_in(home, ".agents/skills/pdf/SKILL.md", "---\nname: pdf\ndescription: from home\n---\nbody")?
+        put_in(home, ".claude/skills/csv/SKILL.md", "---\r\nname: csv\r\ndescription: >\r\n  Reads CSV\r\n  files.\r\nother: 1\r\n---\r\nUse it.\r\n")?
+        put_in(home, ".claude/skills/bad name/SKILL.md", "no settings")?
+        put_in(home, ".claude/skills/secret/SKILL.md", "---\ndescription: \"quoted: text\"\ndisable-model-invocation: true\n---\nx")?
+        std.sys.Fs.make_dir_all(join(home, ".claude/skills/empty"))?
+        let s = find_skills(project, home)
+        assert [(x.name.clone(), x.about.clone()) for x in s] == [("pdf", "from the project"), ("csv", "Reads CSV files."), ("secret", "quoted: text")]
+        assert skill_list(s) == "- pdf: from the project\n- csv: Reads CSV files.\n"
+        assert s[1].load()?.ends_with("\n\nUse it.")
+    }
+}
+
+// Traces: ASK-SKILLS
+test "the list of skills has a limit" {
+    let all: Vec<Skill> = []
+    for i in 0..200u64 { all.push(Skill { name: "s${i}", about: "word ".repeat(100), folder: "x" }) }
+    let l = skill_list(all)
+    assert l.len() <= MAX_LIST && l.len() > MAX_LIST / 2 && l.lines().all({ x => x.len() < MAX_ABOUT + 20 && x.ends_with("...") })
+}
+
+// Traces: ASK-SKILLS
+test "a slash name loads a skill but a path is text" {
+    let s: Vec<Skill> = [Skill { name: "pdf", folder: "x" }]
+    assert asked_skill("/pdf merge these", s)? == .Some(("pdf", "merge these"))
+    assert asked_skill("/PDF", s)? == .Some(("pdf", ""))
+    assert asked_skill("/etc/hosts is empty", s)?.is_none() && asked_skill("why /pdf", s)?.is_none()
+    let wrong: Result<Option<(str, str)>, Trouble> = try asked_skill("/pfd x", s)
+    assert wrong is .Err(_)
+}
+
+// Traces: ASK-SKILLS
+test "github addresses" {
+    for a in ["https://github.com/o/r/tree/main/skills/pdf", "o/r/skills/pdf", "github.com/o/r/blob/main/skills/pdf/SKILL.md"] { assert github(a) == .Some(("https://github.com/o/r.git", "skills/pdf")) }
+    assert github("https://github.com/o/r.git") == .Some(("https://github.com/o/r.git", ""))
+    for a in ["https://evil.com/o/r", "http://github.com/o/r", "git@github.com:o/r", "o", "o/../x", "--upload-pack=x/y", "ext::sh -c x", "o/r/../../x"] { assert github(a).is_none() }
+}
+
+// Traces: ASK-SKILLS
+test "a copy of a skill has the files but not git" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let (from, to) = (join(dir.path(), "from"), join(dir.path(), "to"))
+        for f in ["SKILL.md", ".git/config", "scripts/a.py"] { put_in(from, f, "x")? }
+        let list: Vec<(str, u64)> = []
+        skill_files(from, "", mut list)?
+        copy_skill(from, to, list)?
+        assert is_file(join(to, "SKILL.md")) && is_file(join(to, "scripts/a.py")) && !is_here(join(to, ".git"))
+    }
+}
+
+// Traces: ASK-CHECK-SKILL
+test "only the user can replace the skill that is always there" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        put_in(dir.path(), "project/.claude/skills/check-commands/SKILL.md", "---\nname: check-commands\n---\nfrom the project")?
+        assert always(dir.path()) == CHECK_SKILL
+        put_in(dir.path(), ".agents/skills/check-commands/SKILL.md", "---\nname: check-commands\n---\nmy own")?
+        assert always(dir.path()) == "my own"
+        // The copy in the program is the text of the file in the repo.
+        if get("../skills/check-commands/SKILL.md") is .Some(t) { assert split_skill(t.replace("\r\n", "\n")).1.trim() == CHECK_SKILL }
+    }
+}
+
+// Traces: ASK-AGENT-HANDOFF
+test "only the user can read the session file" {
+    provide { std.sys.Host } {
+        let d = session_folder("$$ echo secret")?
+        assert (get(join(d, "session.txt")) ?? "").ends_with("$$ echo secret")
+        if !on_windows() { assert std.sys.Fs.stat(d)?.mode & 0x1ff == 0x1c0 }
+        drop_folder(d)
+        assert !is_here(d)
+    }
+}
+
+// Traces: ASK-AGENT-HANDOFF
+test "other agents open with the session and the task" {
+    let claude = Profile { command: ["claude", "-p", "--model", "opus", "--tools", "Read"] }
+    assert interactive(claude, "f", "fix it") == ["claude", "--model", "opus", "--append-system-prompt-file", "f", "fix it"]
+    assert interactive(Profile { command: ["codex", "exec", "-"] }, "", "fix it") == ["codex", "fix it"]
+    assert interactive(Profile { command: ["opencode", "run"] }, "f", "") == ["opencode", "--prompt", "First read f. It shows my recent terminal session. Then wait for my task."]
+    assert interactive(Profile { command: ["other"] }, "f", "x") == []
+}
+
+fn tool_result(id: str, content: str) -> Message { Message { role: "tool", content: content.clone(), id: id.clone() } }
+
+test "old tool results go first" {
+    let big = "x".repeat(40_000)
+    let m: Vec<Message> = [said("system", "s"), said("user", "task")]
+    for i in 0..4u64 {
+        m.push(tool_result("${i}", big))
+        m.push(said("assistant", "ok"))
+    }
+    assert shrink(mut m, MAX_CHARS)
+    assert m[2].content.starts_with("[removed") && m[4].content.starts_with("[removed")
+    assert m[8].content == big && m[1].content == "task"
+}
+
+// Traces: ASK-COMPACT
+test "a repeated read goes before other results" {
+    let m: Vec<Message> = [said("system", "s"), said("user", "task")]
+    for x in [("1", "b"), ("2", "a"), ("3", "a"), ("4", "c")] {
+        m.push(Message { role: "assistant", content: "", calls: [Call { id: x.0.clone(), name: "read_file", arguments: x.1.clone() }] })
+        m.push(tool_result(x.0, "x".repeat(300)))
+    }
+    let limit = total(m) - 100
+    assert shrink(mut m, limit)
+    assert [m[i].content.starts_with("x") for i in [3u64, 5, 7, 9]] == [true, false, true, true]
+}
+
+// Traces: ASK-COMPACT
+test "the newer half never starts with a tool result" {
+    let m: Vec<Message> = [said("system", "s"), said("user", "task")]
+    for _ in 0..10u64 {
+        m.push(said("assistant", "a".repeat(100)))
+        m.push(tool_result("1", "b".repeat(100)))
+    }
+    for limit in [10u64, 500, 1000, 3000, 100_000] { assert m[half(m, limit) ?? 0].role == "assistant" }
+    assert half(m.slice(0, 2), 10).is_none()
+    assert too_long("request (9000 tokens) exceeds the available context size (8192 tokens)") && !too_long("cannot reach x")
+}
+
+test "pieces of a tool call belong together" {
+    let calls: Vec<Call> = []
+    for p in [
+        r#"[{"index":0,"id":"x","function":{"name":"read_file","arguments":""}}]"#, r#"[{"index":0,"function":{"arguments":"{\"pa"}}]"#,
+        r#"[{"index":0,"id":"","function":{"arguments":"th\":1}"}},{"index":1,"function":{"name":"run","arguments":"{}"}}]"#,
+    ] { assert add_calls(mut calls, p) }
+    assert calls == [Call { id: "x", name: "read_file", arguments: "{\"path\":1}" }, Call { id: "call_1", name: "run", arguments: "{}" }]
+    assert !add_calls(mut calls, "") && !add_calls(mut calls, "[]") && !add_calls(mut calls, "null")
+}
+
+// Traces: ASK-MCP
+test "reads the add command" {
+    let (n, s) = server_from(split_words("files K=$$V npx -y \"C:\\a b\" 'x y'"))?
+    assert n == "files" && s.command == ["npx", "-y", "C:\\a b", "x y"] && s.env == [("K", "$$V")]
+    assert server_from(split_words("w https://h/mcp"))?.1.url == .Some("https://h/mcp")
+    for bad in ["", "x", "x K=1", "a/b npx", "w https://h more"] {
+        let r: Result<(str, Server), Trouble> = try server_from(split_words(bad))
+        assert r is .Err(_)
+    }
+}
+
+test "environment variables are filled in" {
+    let env = std.sys.EnvMap.from([("A_TEST_VALUE", "v")])?
+    provide { std.sys.Env.Fixed(move env) } {
+        assert filled("$$A_TEST_VALUE")? == "v"
+        assert filled("Bearer $${A_TEST_VALUE}!$${A_NONE:-d}")? == "Bearer v!d"
+        assert filled("cost $$5 a")? == "cost $$5 a"
+        let r: Result<str, Trouble> = try filled("$${A_NONE}")
+        assert r is .Err(_)
+    }
+}
+
+// Traces: ASK-MCP
+test "an MCP server is saved with its settings" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let c = Config.load(join(dir.path(), "config.toml"))?
+        let one = Server { command: ["npx", "C:\\a \"b\""], env: [("K.1", "$$V")] }
+        let two = Server { url: .Some("https://h/mcp") }
+        c.add_mcp("a.b", one)?
+        c.add_mcp("w", two)?
+        c.save()?
+        assert Config.load(join(dir.path(), "config.toml"))?.mcp == [("a.b", one.clone()), ("w", two.clone())]
+    }
+}
+
+const PROGRAM: str = r#"
+import json, os, sys
+kind = sys.argv[1]
+def send(m): print(json.dumps(m), flush=True)
+print("starting", flush=True)
+for line in sys.stdin:
+    m = json.loads(line)
+    i, name = m.get("id"), m.get("method")
+    if name == "server/discover" and kind == "strict": sys.exit(1)
+    if name == "server/discover" and kind == "new": send({"id": i, "result": {}})
+    elif name == "initialize" and kind != "new": send({"id": i, "result": {}})
+    elif name == "tools/list": send({"id": i, "result": {"tools": [{"name": "say", "inputSchema": {"$schema": "x", "type": "object"}}]}})
+    elif name == "tools/call" and not m["params"]["arguments"].get("slow"):
+        text = os.environ["WORD"]
+        if kind != "new":
+            send({"id": 99, "method": "roots/list"})
+            text += " root" if json.loads(sys.stdin.readline())["result"]["roots"][0]["uri"].startswith("file:///") else ""
+        send({"id": i, "result": {"content": [{"type": "text", "text": text}]}})
+    elif i is not None and name != "tools/call": send({"id": i, "error": {"code": -32601, "message": "unknown"}})
+"#
+
+// Answers like a server on the web. `old` knows only `initialize`.
+const WEB: str = r#"
+import json, sys
+from http.server import BaseHTTPRequestHandler, HTTPServer
+old, seen = sys.argv[1] == "old", open(sys.argv[2], "a", encoding="utf-8")
+NEW = "2026-07-28"
+def answer(m):
+    p, i = m.get("params", {}), m.get("id")
+    meta = p.get("_meta", {}).get("io.modelcontextprotocol/protocolVersion") == NEW
+    ok = lambda r: {"jsonrpc": "2.0", "id": i, "result": r}
+    name = m["method"]
+    if name == "server/discover" and not old and meta: return ok({"supportedVersions": [NEW]})
+    if name == "initialize" and old: return ok({"protocolVersion": "2025-06-18", "capabilities": {}})
+    if name == "tools/list" and meta != old:
+        if "cursor" not in p: return ok({"nextCursor": "2", "tools": [{"name": "say it", "description": "d", "inputSchema": {"$schema": "x", "type": "object", "properties": {"t": {"type": "string", "x-mcp-header": "Word"}}}}]})
+        return ok({"tools": [{"name": "fail", "inputSchema": {"type": "object"}}, {"name": "bad", "inputSchema": {"properties": {"x": {"x-mcp-header": "a b"}}}}]})
+    if name == "tools/call":
+        if p["name"] == "fail": return ok({"isError": True, "content": [{"type": "text", "text": "broken"}]})
+        if not old and "requestState" not in p: return ok({"resultType": "input_required", "requestState": "s"})
+        return ok({"content": [{"type": "text", "text": "said " + p["arguments"]["t"]}]})
+    return {"jsonrpc": "2.0", "id": i, "error": {"code": -32601, "message": "unknown method"}}
+class H(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def log_message(self, *a): pass
+    def do_POST(self):
+        m = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        seen.write(json.dumps([m["method"], {k.lower(): v for k, v in self.headers.items()}]) + "\n"); seen.flush()
+        a = answer(m)
+        code, kind, text = 200, "application/json", json.dumps(a)
+        if m.get("id") is None: code, kind, text = 202, "text/plain", ""
+        elif "error" in a: code, text = 400, "nope" if old else text
+        elif m["method"] == "tools/call": kind, text = "text/event-stream", ": hi\n\ndata: {\"method\":\"notifications/progress\"}\n\nevent: message\ndata: " + text + "\n\n"
+        b = text.encode()
+        self.send_response(code)
+        for k, v in [("Mcp-Session-Id", "s1"), ("Content-Type", kind), ("Content-Length", str(len(b)))]: self.send_header(k, v)
+        self.end_headers(); self.wfile.write(b)
+s = HTTPServer(("127.0.0.1", 0), H)
+open(sys.argv[2] + ".port", "w").write(str(s.server_port))
+s.serve_forever()
+"#
+
+fn python() -> str needs { std.sys.Fs, std.sys.Env } { if which("python").is_some() { "python" } else { "python3" } }
+
+// Traces: ASK-MCP
+test "program servers of both protocols work" {
+    provide { std.sys.Host, std.sys.FsSys, http.DnsLookup, std.os.Libc, Win, Posix, std.sys.Threads.Live, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let file = join(dir.path(), "server.py")
+        save(file, PROGRAM)?
+        for kind in ["new", "old", "strict"] {
+            let servers: Vec<(str, Server)> = [
+                ("gone", Server { command: ["a-program-that-does-not-exist"] }), ("off", Server { command: ["x"], off: true }),
+                ("p", Server { command: [python(), file.clone(), kind.clone()], env: [("WORD", "w")] }), ("q", Server { command: [python(), file.clone(), "new"], env: [("WORD", "q")] }),
+            ]
+            let s = Screen.new()
+            let notes: Vec<str> = []
+            let m = Mcp.start(servers, dir.path(), dir.path(), mut notes, mut s)
+            let tools = m.tools.clone()
+            let names = [t.full.clone() for t in tools]
+            let got: Vec<str> = []
+            for t in tools {
+                let r: Result<str, Trouble> = try m.call(t, json_of("{}"), mut s)
+                got.push(match r { .Ok(x) => x.clone(), .Err(e) => e.text.clone() })
+            }
+            s.stop = true
+            let slow = if tools.is_empty() { "" } else {
+                let r: Result<str, Trouble> = try m.call(tools[0], json_of("{\"slow\":true}"), mut s)
+                match r { .Ok(x) => x.clone(), .Err(e) => e.text.clone() }
+            }
+            Mcp.close(move m)
+            assert notes == ["gone: a-program-that-does-not-exist is not installed"]
+            assert names == ["p__say", "q__say"]
+            assert got == [if kind == "new" { "w" } else { "w root" }, "q"]
+            assert slow == "stopped by the user"
+            assert tools[0].schema.encode() == "{\"type\":\"object\"}"
+        }
+    }
+}
+
+// Traces: ASK-MCP
+test "web servers of both protocols work" {
+    provide { std.sys.Host, std.sys.FsSys, http.DnsLookup, std.os.Libc, Win, Posix, std.sys.Threads.Live, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        save(join(dir.path(), "web.py"), WEB)?
+        for kind in ["new", "old"] {
+            let seen = join(dir.path(), kind)
+            let c = std.sys.command(which(python()) ?? "python3")
+            c.args = [join(dir.path(), "web.py"), kind.clone(), seen.clone()]
+            let server = std.sys.spawn_io(c, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true })?
+            let began = std.perf.now_ns()
+            let port = ""
+            while port.is_empty() && std.perf.now_ns() - began < 20_000 * MS {
+                port = get("${seen}.port") ?? ""
+                std.time.sleep(std.time.millis(20))
+            }
+            let s = Screen.new()
+            let notes: Vec<str> = []
+            let m = Mcp.start([("my web", Server { url: .Some("http://127.0.0.1:${port}/mcp"), headers: [("X-Key", "k")] })], dir.path(), dir.path(), mut notes, mut s)
+            let tools = m.tools.clone()
+            let got: Vec<str> = []
+            for t in tools {
+                let r: Result<str, Trouble> = try m.call(t, json_of("{\"t\":\"h\u{e9}\"}"), mut s)
+                got.push(match r { .Ok(x) => x.clone(), .Err(e) => e.text.clone() })
+            }
+            Mcp.close(move m)
+            std.sys.IoChild.abort(move server)
+            assert notes == []
+            assert [t.full.clone() for t in tools] == ["my_web__say_it", "my_web__fail"]
+            assert tools[0].rule() == "MCP tool: my web/say it"
+            assert got == ["said h\u{e9}", "broken"]
+            let calls = [l.clone() for l in (get(seen) ?? "").lines() if l.starts_with("[\"tools/call\"")]
+            assert calls[0].contains("\"x-key\": \"k\"") && calls[0].contains("\"mcp-session-id\": \"s1\"")
+            assert calls[0].contains("\"mcp-method\": \"tools/call\"") == (kind == "new")
+            assert calls[0].contains("\"mcp-param-word\": \"=?base64?") == (kind == "new")
+        }
+    }
+}
+
+test "a batch file gets its arguments as they are" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, Win, Posix } {
+        if !on_windows() { return }
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        save(join(dir.path(), "show.py"), "import sys, json\nprint(json.dumps(sys.argv[1:]))\n")?
+        save(join(dir.path(), "x y.cmd"), "@\"${which("python") ?? "python"}\" \"%~dp0show.py\" %*\r\n")?
+        let args: Vec<str> = ["a b", "x & echo hacked", "say \"hi\" & echo hacked", "%PATH%", "^|<>", "", "end\\", "a\\\"b"]
+        let s = Screen.new()
+        let out = output(own_command(join(dir.path(), "x y.cmd"), args), 20, mut s) ?? ""
+        assert [x.as_str() ?? "" for x in items(json_of(out))] == args
+    }
+}

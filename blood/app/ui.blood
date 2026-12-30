@@ -1,0 +1,236 @@
+// The lists and the text line of the wizard. Part of src/ui.rs, 2026-12-30.
+namespace app
+
+const BOLD: str = "\x1b[1m"
+const ACCENT: str = "\x1b[36m"
+
+struct Row { heading: str, text: str, note: str }
+
+fn row(heading: str, text: str, note: str) -> Row { Row { heading: heading.clone(), text: text.clone(), note: note.clone() } }
+
+// The keys that the user typed. Keys that come too early stay here for the next question.
+struct Keys { decoder: core.Decoder = core.Decoder.new(), high: u32 = 0, waiting: Vec<core.Press> = [] }
+
+@derive(Eq, Show, Copy)
+enum Press { Up, Down, PageUp, PageDown, Enter, Esc, Stop, Back, Tab, Char(u32), Other }
+
+// None means that the window is gone.
+fn Keys.next(mut k: Keys) -> Option<Press> needs { Win, std.os.Libc } {
+    while k.waiting.is_empty() {
+        let b = read_keys(mut k.high)
+        if b.is_empty() { return .None }
+        for p in move k.decoder.push(b) { k.waiting.push(move p) }
+        // The terminal sends a complete sequence at once, so an Esc at the end is the key itself.
+        if k.decoder.lone_esc() { for p in move k.decoder.take_esc() { k.waiting.push(move p) } }
+    }
+    let p = k.waiting.remove(0) catch { _ => return .None }
+    .Some(meaning(p.key, lossy(p.raw)))
+}
+
+fn meaning(key: core.Key, raw: str) -> Press {
+    match key {
+        .Char(c) => .Char(c),
+        .Enter => .Enter,
+        .Esc => .Esc,
+        .Backspace => .Back,
+        .Tab => .Tab,
+        .Ctrl(c) => if c == 'c' || c == 'd' { .Stop } else { .Other },
+        .Other => match raw {
+            "\x1b[A" | "\x1bOA" => .Up,
+            "\x1b[B" | "\x1bOB" => .Down,
+            "\x1b[5~" => .PageUp,
+            "\x1b[6~" => .PageDown,
+            _ => if raw.starts_with("\x1b[38;") { .Up } else if raw.starts_with("\x1b[40;") { .Down } else { .Other },
+        },
+        _ => .Other,
+    }
+}
+
+struct List { title: str, rows: Vec<Row>, marks: Option<Vec<bool>> = .None, filter: str = "", at: u64 = 0 }
+
+fn List.shown(l: List) -> Vec<u64> {
+    let words = std.text.split_whitespace(l.filter.lower())
+    let out: Vec<u64> = []
+    for i in 0..l.rows.len() {
+        let t = "${l.rows[i].heading} ${l.rows[i].text} ${l.rows[i].note}".lower()
+        if (words.all { w => t.contains(w) }) { out.push(i) }
+    }
+    out
+}
+
+fn List.frame(l: List, width: u64, height: u64) -> Vec<str> {
+    let shown = l.shown()
+    let lines: Vec<str> = ["${BRAND} ${BOLD}${l.title}${OFF}", ""]
+    let room = std.num.clamp(less(height, 8), 3, 16)
+    let first = std.num.min(less(l.at, room - 1), less(shown.len(), room))
+    let wide: u64 = 0
+    for i in shown { wide = std.num.max(wide, visible(l.rows[i].text)) }
+    wide = std.num.min(wide, width / 2)
+    let heading = ""
+    for n in first..std.num.min(first + room, shown.len()) {
+        let r = l.rows[shown[n]].clone()
+        if r.heading != heading {
+            heading = r.heading.clone()
+            lines.push("  ${DIM}${heading}${OFF}")
+        }
+        let mark = match l.marks { .Some(m) => if m[shown[n]] { "[x] " } else { "[ ] " }, .None => "" }
+        let text = clip(r.text, wide)
+        let pad = " ".repeat(less(wide, visible(text)))
+        let start = if n == l.at { "${ACCENT}>" } else { " " }
+        lines.push("${start} ${mark}${text}${OFF}${pad}  ${DIM}${r.note}${OFF}")
+    }
+    if shown.is_empty() { lines.push("  ${DIM}nothing matches${OFF}") } else if shown.len() > room { lines.push("  ${DIM}${l.at + 1} of ${shown.len()}${OFF}") }
+    lines.push("")
+    let keys = if l.marks.is_some() { "Up/Down: move   Space: select   Enter: continue   Esc: back" } else if l.filter.is_empty() { "Up/Down: move   Type: filter   Enter: choose   Esc: back" } else { "Filter: ${l.filter}${OFF}${DIM}   Enter: choose   Esc: remove the filter" }
+    lines.push("${DIM}${keys}${OFF}")
+    [clip(x, less(width, 1)) for x in lines]
+}
+
+enum Answer { Wait, Back, Take(Vec<u64>) }
+
+fn List.key(mut l: List, k: Press) -> Answer {
+    let shown = l.shown()
+    let last = less(shown.len(), 1)
+    match k {
+        .Up => l.at = if l.at > 0 { l.at - 1 } else { last },
+        .Down => l.at = if l.at + 1 < shown.len() { l.at + 1 } else { 0 },
+        .PageUp => l.at = less(l.at, 10),
+        .PageDown => l.at = std.num.min(l.at + 10, last),
+        .Stop => return .Back,
+        .Esc => {
+            if l.filter.is_empty() { return .Back }
+            l.filter = ""
+            l.at = 0
+        }
+        .Enter => {
+            if l.at >= shown.len() { return .Wait }
+            let picked: Vec<u64> = []
+            if l.marks is .Some(m) { for i in 0..m.len() { if m[i] { picked.push(i) } } }
+            return .Take(if picked.is_empty() { [shown[l.at]] } else { picked })
+        }
+        .Char(c) => {
+            if l.marks.is_none() {
+                l.filter.push_scalar(std.text.Char(c))
+                l.at = 0
+            } else if c == ' ' && l.at < shown.len() {
+                let m = l.marks.clone() ?? []
+                m[shown[l.at]] = !m[shown[l.at]]
+                l.marks = .Some(m)
+            }
+        }
+        .Back => {
+            l.filter = without_last(l.filter)
+            l.at = 0
+        }
+        _ => {}
+    }
+    .Wait
+}
+
+fn less(a: u64, b: u64) -> u64 { if a > b { a - b } else { 0 } }
+
+fn without_last(s: str) -> str { if s.is_empty() { "" } else { s[0..s.floor_char_boundary(s.len() - 1)].clone() } }
+
+// One choice, or None for back.
+fn choose(title: str, rows: Vec<Row>, start: u64, mut s: Screen) -> Option<u64> needs { Win, Posix, std.os.Libc, std.sys.Stdio } {
+    let all = show_list(List { title: title.clone(), rows: rows.clone(), at: start }, mut s) ?? return .None
+    .Some(all[0])
+}
+
+fn check_list(title: str, rows: Vec<Row>, marks: Vec<bool>, mut s: Screen) -> Option<Vec<u64>> needs { Win, Posix, std.os.Libc, std.sys.Stdio } {
+    let at = marks.find_index { m => m } ?? 0
+    show_list(List { title: title.clone(), rows: rows.clone(), marks: .Some(marks.clone()), at }, mut s)
+}
+
+fn show_list(move l: List, mut s: Screen) -> Option<Vec<u64>> needs { Win, Posix, std.os.Libc, std.sys.Stdio } {
+    s.end_status()
+    let raw = raw_on() ?? return .None
+    s.hide_cursor()
+    let drawn: u64 = 0
+    let found: Option<Vec<u64>> = .None
+    while true {
+        let size = window_size()
+        let lines = l.frame(size.cols.to_u64(), size.rows.to_u64())
+        print("${erase(drawn)}${std.text.join(lines, "\r\n")}")
+        drawn = lines.len()
+        let .Some(k) = s.keys.next() else { break }
+        match l.key(k) {
+            .Wait => {}
+            .Back => break,
+            .Take(all) => {
+                found = .Some(all.clone())
+                break
+            }
+        }
+    }
+    print(erase(drawn))
+    raw_off(raw)
+    found
+}
+
+fn erase(lines: u64) -> str { if lines == 0 { "" } else if lines == 1 { "\r\x1b[J" } else { "\r\x1b[${lines - 1}A\x1b[J" } }
+
+fn line(prompt: str, hidden: bool, mut s: Screen) -> Option<str> needs { Win, Posix, std.os.Libc, std.sys.Stdio } { line_with(prompt, hidden, [], mut s) }
+
+// Tab completes one of `names` at the start of the line.
+fn line_with(prompt: str, hidden: bool, names: Vec<str>, mut s: Screen) -> Option<str> needs { Win, Posix, std.os.Libc, std.sys.Stdio } {
+    s.end_status()
+    let raw = raw_on() ?? return .None
+    s.show_cursor()
+    let text = ""
+    let fits: Vec<str> = []
+    let found: Option<str> = .None
+    while true {
+        let shown = if hidden { "*".repeat(text.char_count()) } else { text.clone() }
+        let gap = if prompt.is_empty() { "" } else { " " }
+        let room = std.num.max(less(window_size().cols.to_u64(), visible(prompt) + 5), 1)
+        let tail = last_chars(shown, room)
+        let choices = clip(std.text.join(fits, "  "), less(room, tail.char_count() + 3))
+        let back = if choices.is_empty() { "" } else { "   ${DIM}${choices}${OFF}\x1b[${visible(choices) + 3}D" }
+        print("\r\x1b[K${BRAND} ${prompt}${gap}${tail}${back}")
+        fits = []
+        match s.keys.next() ?? Press.Stop {
+            .Esc | .Stop => {
+                print("\r\x1b[K")
+                break
+            }
+            .Enter => {
+                print("\r\n")
+                found = if text.trim().is_empty() { .None } else { .Some(text.trim()) }
+                break
+            }
+            .Back => text = without_last(text),
+            .Tab => if !text.is_empty() {
+                let (new, all) = complete(text, names)
+                text = new
+                fits = all
+            },
+            .Char(c) => text.push_scalar(std.text.Char(c)),
+            _ => {}
+        }
+    }
+    raw_off(raw)
+    found
+}
+
+fn visible(s: str) -> u64 { clip_at(s, 1_000_000).1 }
+
+fn clip(s: str, width: u64) -> str { clip_at(s, width).0 }
+
+// Counts only what shows on the screen, so color codes do not use width.
+fn clip_at(s: str, width: u64) -> (str, u64) {
+    let out = ""
+    let n: u64 = 0
+    let code = false
+    for c in s.chars() {
+        if c == 0x1b { code = true }
+        if code {
+            out.push_scalar(c)
+            code = c != 'm'
+        } else if n < width {
+            out.push_scalar(c)
+            n += 1
+        }
+    }
+    (out, n)
+}

@@ -1,0 +1,479 @@
+// Which commands may run without a question. The second part of src/permit.rs, 2026-12-30.
+namespace app
+
+const EDITS: str = "edits in the project"
+const MCP_RULE: str = "MCP tool: "
+
+// The next word of these is a script, a program or a setting, so a rule covers only the exact command.
+const EXACT: [str; 11] = ["run", "exec", "x", "dlx", "tool", "api", "config", "alias", "compose", "run-script", "pip"]
+
+// These start the program that their arguments name.
+const WRAPPERS: [str; 27] = [
+    "eval", "source", ".", "exec", "command", "builtin", "env", "sudo", "doas", "xargs", "nohup", "time", "timeout", "nice", "setsid", "watch",
+    "trap", "alias", "find", "parallel", "invoke-expression", "invoke-command", "start-process", "start-job", "foreach-object", "set-alias", "new-alias",
+]
+
+const SHELLS: [str; 9] = ["bash", "sh", "zsh", "dash", "fish", "cmd", "powershell", "pwsh", "wsl"]
+
+const CMDLETS: [str; 15] = [
+    "get-childitem", "get-content", "get-location", "get-item", "select-string", "select-object", "sort-object", "measure-object", "where-object",
+    "test-path", "resolve-path", "get-filehash", "compare-object", "write-output", "get-date",
+]
+
+// These use their arguments as text and open no files.
+const NO_PATHS: [str; 7] = ["echo", "printf", "true", "false", "seq", "tr", "pwd"]
+
+fn long_name(name: str, shell: Kind) -> str {
+    if shell is .PowerShell { for a in aliases() { if a.0 == name { return a.1.clone() } } }
+    name.clone()
+}
+
+// "C:\Git\git.exe" and "GIT" are both "git".
+fn program_of(word: str) -> str {
+    let parts = word.replace("\\", "/").split("/")
+    let last = parts[parts.len() - 1].lower()
+    for e in [".exe", ".cmd", ".bat"] {
+        if last.ends_with(e) {
+            last = last[0..(last.len() - e.len())].clone()
+            break
+        }
+    }
+    if one(last, ["iex", "icm", "start", "saps", "sajb", "%", "foreach", "sal", "nal"]) { long_name(last, .PowerShell) } else { last }
+}
+
+// In both shells `rm` and `Remove-Item` are the same thing for a deny rule.
+fn same_program(a: str, b: str) -> bool { long_name(program_of(a), .PowerShell) == long_name(program_of(b), .PowerShell) }
+
+fn known_words(words: Vec<Option<str>>) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in words { if w is .Some(t) { out.push(t.clone()) } }
+    out
+}
+
+// The target, when the command is only one `cd`.
+fn Parsed.change_folder(p: Parsed, shell: Kind) -> Option<str> {
+    if p.parts.len() != 1 || p.unclear || p.writes || !p.reads.is_empty() { return .None }
+    let words = known_words(p.parts[0])
+    if words.len() != 2 || p.parts[0].len() != 2 { return .None }
+    if words[0] == "cd" || long_name(words[0].lower(), shell) == "set-location" { .Some(words[1].clone()) } else { .None }
+}
+
+// What a saved rule for this command covers. None means that no rule is possible.
+fn Parsed.rule(p: Parsed, command: str) -> Option<str> {
+    if p.parts.len() != 1 || p.unclear || p.writes || !p.reads.is_empty() { return .None }
+    let words = known_words(p.parts[0])
+    if words.is_empty() { return .None }
+    let name = program_of(words[0])
+    let is_shell = one(name, SHELLS)
+    let script = is_shell && words.len() > 1 && !words[1].starts_with("-") && !words[1].starts_with("/")
+    if one(name, WRAPPERS) || is_shell && !script { return .None }
+    let two = words.len() > 1 && one(words[0], WITH_SUBCOMMANDS) && !words[1].starts_with("-") && !one(words[1], EXACT)
+    let rule = if two { "${words[0]} ${words[1]}" } else { command.trim().clone() }
+    if rule == EDITS || rule.starts_with(MCP_RULE) { .None } else { .Some(rule) }
+}
+
+fn Parsed.denied(p: Parsed, command: str, rule: str, shell: Kind) -> bool needs { syntax.Parser } {
+    p.denied_at(command, std.text.split_whitespace(rule.lower()), shell, 0)
+}
+
+fn Parsed.denied_at(p: Parsed, command: str, rule: Vec<str>, shell: Kind, depth: u64) -> bool needs { syntax.Parser } {
+    if rule.is_empty() { return false }
+    for words in p.parts {
+        if hits(words, 0, rule) { return true }
+        if words.is_empty() { continue }
+        let .Some(first) = words[0].clone() else { continue }
+        let name = program_of(first)
+        if !one(name, WRAPPERS) && !one(name, SHELLS) { continue }
+        for i in 1..words.len() {
+            if hits(words, i, rule) { return true }
+            if depth < 4 && words[i] is .Some(t) {
+                if has_any(t, " \t\n\r") && parse_command(t, shell).denied_at(t, rule, shell, depth + 1) { return true }
+            }
+        }
+    }
+    p.unclear && plain_text_has(command, rule)
+}
+
+fn is_flag(w: str) -> bool { w.starts_with("-") && w.len() > 1 }
+
+fn is_letters(s: str) -> bool {
+    for b in std.bytes.of_str(s) { if !(b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z') { return false } }
+    true
+}
+
+// "-rf" is "-r -f".
+fn split_option(w: str) -> Vec<str> {
+    if w.starts_with("--") || w.len() <= 2 || !is_letters(w[1..w.len()]) { return [before(w, "=")] }
+    let out: Vec<str> = []
+    for i in 1..w.len() { out.push("-${w[i..(i + 1)]}") }
+    out
+}
+
+fn before(s: str, mark: str) -> str {
+    let at = try { s.find(mark)? } catch { std.NotFound {} => s.len() }
+    s[0..at].clone()
+}
+
+// Whether the words from `start` are the command of the rule.
+fn hits(words: Vec<Option<str>>, start: u64, rule: Vec<str>) -> bool {
+    if start >= words.len() { return false }
+    let .Some(first) = words[start].clone() else { return false }
+    if !same_program(first, rule[0]) { return false }
+    let args = [(w.clone() ?? "").lower() for w in words.slice(start + 1, words.len())]
+    let have: Vec<str> = []
+    for a in args { if is_flag(a) { for o in split_option(a) { have.push(o.clone()) } } }
+    let names: Vec<str> = []
+    for w in rule.slice(1, rule.len()) {
+        if is_flag(w) {
+            for o in split_option(w) { if !have.contains(o) { return false } }
+        } else { names.push(w.clone()) }
+    }
+    if names.is_empty() { return true }
+    // The word after an option can be its value or the subcommand, as in `git -C folder push`.
+    let after_option = false
+    for i in 0..args.len() {
+        if is_flag(args[i]) {
+            after_option = true
+            continue
+        }
+        let rest = [a.clone() for a in args.slice(i, args.len()) if !is_flag(a)]
+        if rest.len() >= names.len() && rest.slice(0, names.len()) == names { return true }
+        if !after_option { return false }
+        after_option = false
+    }
+    false
+}
+
+// For commands that the parser cannot read: better one refusal too many.
+fn plain_text_has(command: str, rule: Vec<str>) -> bool {
+    let words: Vec<str> = []
+    let word = ""
+    for c in command.lower().chars() {
+        if std.text.is_whitespace(c) || c < 128 && has_byte(";&|<>$$`(){}'\"", c.to_u8()) {
+            if !word.is_empty() { words.push(word.clone()) }
+            word = ""
+        } else { word.push_scalar(c) }
+    }
+    if !word.is_empty() { words.push(word) }
+    let i: u64 = 0
+    while i + rule.len() <= words.len() {
+        if words.slice(i, i + rule.len()) == rule { return true }
+        i += 1
+    }
+    false
+}
+
+// True when the command only reads files of the project.
+fn Parsed.only_reads(p: Parsed, shell: Kind, folder: str, project: str) -> bool needs { std.sys.Fs } {
+    if p.unclear || p.writes { return false }
+    let folders: Vec<str> = [folder.clone()]
+    for part in p.parts {
+        let words = known_words(part)
+        // A path as the program name could be a program from the project.
+        if words.is_empty() || has_any(words[0], "/\\*?[") { return false }
+        let name = long_name(words[0].lower(), shell)
+        let args = words.slice(1, words.len())
+        let paths_good = true
+        for a in args { if path_of(a) is .Some(w) { if !good_path(folders, w, shell, project) { paths_good = false } } }
+        if name == "cd" || name == "set-location" {
+            if args.len() != 1 || args[0].starts_with("-") || !paths_good { return false }
+            // After `cd a || x`, the folder can be the old one or the new one.
+            let to = if shell is .PowerShell { args[0].replace("\\", "/") } else { args[0].clone() }
+            for i in 0..folders.len() { folders.push(join(folders[i], native_path(to))) }
+            if folders.len() > 64 { return false }
+            continue
+        }
+        let ok = if shell is .PowerShell && one(name, CMDLETS) {
+            name == "write-output" || paths_good && args.all({ a => drive_or_plain(a) && !a.lower().starts_with("-follow") })
+        } else {
+            // PowerShell 5.1 can split an argument with a quote into more arguments.
+            let splits = shell is .PowerShell && args.any({ a => a.contains("\"") || a.contains(" ") && a.ends_with("\\") })
+            !splits && (one(name, NO_PATHS) || paths_good) && program_reads(name, args, shell) && (name != "git" || folders.len() == 1 && git_is_plain(folder))
+        }
+        if !ok { return false }
+    }
+    for r in p.reads { if !good_path(folders, r, shell, project) { return false } }
+    true
+}
+
+fn short_has(a: str, set: str) -> bool { a.starts_with("-") && !a.starts_with("--") && has_any(a, set) }
+
+// GNU programs and git accept a shorter form of a long option.
+fn long_is(a: str, full: [str]) -> bool {
+    let a = before(a, "=")
+    if a.len() <= 2 || !a.starts_with("--") { return false }
+    for f in full { if f.starts_with(a) { return true } }
+    false
+}
+
+const FIND_OPTIONS: [str; 23] = [
+    "-name", "-iname", "-path", "-ipath", "-type", "-maxdepth", "-mindepth", "-size", "-mtime", "-mmin", "-newer", "-print", "-print0", "-not",
+    "-o", "-a", "-and", "-or", "-empty", "-regex", "-iregex", "-prune", "-ls",
+]
+
+fn program_reads(name: str, args: Vec<str>, shell: Kind) -> bool {
+    let options = [a.clone() for a in args if is_flag(a)]
+    if one(name, ["python", "python3", "node", "npm", "cargo", "rustc", "dotnet", "go"]) { return args.len() == 1 && (args[0] == "--version" || name == "go" && args[0] == "version") }
+    if name == "git" { return git_reads(args) }
+    if name == "rg" { return !(options.any { a => short_has(a, "zL") || a.starts_with("--pre") || a.starts_with("--hostname-bin") || a.starts_with("--search-zip") || a.starts_with("--follow") }) }
+    if name == "grep" { return !(options.any { a => short_has(a, "R") || long_is(a, ["--dereference-recursive"]) }) }
+    if one(name, ["pwd", "true", "false", "seq", "tr", "printf", "echo", "head", "tail", "wc", "cut", "stat", "basename", "dirname", "which"]) { return true }
+    if shell is .PowerShell { return false }
+    match name {
+        // With these options, they follow links out of the project.
+        "ls" | "du" => !(options.any { a => short_has(a, "LH") || long_is(a, ["--dereference", "--dereference-args", "--dereference-command-line"]) }),
+        "diff" => !(options.any { a => short_has(a, "r") || long_is(a, ["--recursive"]) }),
+        "cat" | "nl" | "tac" | "rev" | "fold" | "comm" | "cmp" | "realpath" | "readlink" => true,
+        "sort" => !(options.any { a => short_has(a, "oT") || long_is(a, ["--output", "--compress-program", "--temporary-directory", "--files0-from"]) }),
+        "uniq" => [a.clone() for a in args if !a.starts_with("-")].len() <= 1,
+        // Only the form that prints lines, because other sed scripts can write files and run programs.
+        "sed" => args.len() > 1 && args[0] == "-n" && args[1].len() > 1 && after(args[1], "0123456789,$$") == "p" && options.len() == 1,
+        "find" => options.all { a => digits(a[1..a.len()]) || one(a, FIND_OPTIONS) },
+        _ => false,
+    }
+}
+
+fn git_reads(args: Vec<str>) -> bool {
+    if args.is_empty() { return false }
+    let sub = args[0].clone()
+    let rest = args.slice(1, args.len())
+    for a in rest { if long_is(a, ["--output", "--ext-diff", "--textconv", "--open-files-in-pager", "--help"]) || sub == "grep" && a.starts_with("-O") { return false } }
+    match sub {
+        "status" | "log" | "diff" | "show" | "ls-files" | "ls-tree" | "blame" | "grep" | "rev-parse" | "describe" | "shortlog" => true,
+        "branch" => rest.all { a => one(a, ["-a", "-r", "-v", "-vv", "--list", "--show-current", "--all"]) },
+        "remote" => rest.all { a => a == "-v" },
+        "tag" => rest.is_empty() || rest.len() == 1 && (rest[0] == "-l" || rest[0] == "--list"),
+        "stash" => rest.len() == 1 && rest[0] == "list",
+        "--version" => rest.is_empty(),
+        _ => false,
+    }
+}
+
+fn is_here(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let _ = std.sys.Fs.stat(path)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+// The folder and all folders around it, nearest first.
+fn around(folder: str) -> Vec<str> {
+    let out: Vec<str> = [folder.clone()]
+    while true {
+        let last = out[out.len() - 1].clone()
+        let up = std.path.parent_in(std.path.host_flavor(), last) catch { std.NotFound {} => return out }
+        if up == last || up.is_empty() || up == "." { return out }
+        out.push(up)
+    }
+    out
+}
+
+// The settings of a downloaded repo can start programs when git only reads.
+fn git_is_plain(folder: str) -> bool needs { std.sys.Fs } {
+    for dir in around(folder) {
+        let git = join(dir, ".git")
+        let bare = is_here(join(dir, "HEAD")) && is_here(join(dir, "objects")) && is_here(join(dir, "refs"))
+        if bare || is_here(git) && is_here(join(dir, ".gitmodules")) { return false }
+        if !is_here(git) { continue }
+        if is_file(git) {
+            let link = (get(git) ?? "").trim()
+            if !link.starts_with("gitdir:") { return false }
+            git = join(dir, link[7..link.len()].trim())
+            if get(join(git, "commondir")) is .Some(common) { git = join(git, common.trim()) }
+        }
+        let .Some(found) = get(join(git, "config")) else { return false }
+        let settings = found.lower()
+        for r in ["fsmonitor", "external", "textconv", "pager", "include", "filter", "command", "hookspath", "program", "worktreeconfig"] { if settings.contains(r) { return false } }
+        return true
+    }
+    false
+}
+
+// The part of an argument that could be a path.
+fn path_of(arg: str) -> Option<str> {
+    if !is_flag(arg) { return .Some(arg.clone()) }
+    if arg.contains("=") { return .Some(arg[(before(arg, "=").len() + 1)..arg.len()].clone()) }
+    // "-f/etc/x" has its value attached, and this text never counts as a safe path.
+    if has_any(arg, "/\\~") || arg.contains("..") { .Some("~") } else { .None }
+}
+
+// "~" leaves the project, and in older versions of Bash ".*" also finds "..".
+fn safe_path(w: str) -> bool {
+    if w.starts_with("~") { return false }
+    for c in w.replace("\\", "/").split("/") { if c.starts_with(".") && has_any(c, "*?[") { return false } }
+    true
+}
+
+// PowerShell reads "env:X" and "HKLM:\X" as paths.
+fn drive_or_plain(a: str) -> bool {
+    if !a.contains(":") { return true }
+    let b = std.bytes.of_str(a)
+    b.len() > 2 && b[1] == ':' && is_letters(a[0..1]) && (b[2] == '\\' || b[2] == '/') && !a[2..a.len()].contains(":")
+}
+
+fn good_path(folders: Vec<str>, word: str, shell: Kind, project: str) -> bool needs { std.sys.Fs } {
+    // PowerShell accepts both slashes on every system.
+    let w = if shell is .PowerShell { word.replace("\\", "/") } else { word.clone() }
+    if !safe_path(w) { return false }
+    for f in folders { if !stays_inside(f, w, project) { return false } }
+    true
+}
+
+// Git Bash writes C:\x as /c/x.
+fn native_path(text: str) -> str {
+    let b = std.bytes.of_str(text)
+    if on_windows() && b.len() > 1 && b[0] == '/' && b[1] < 128 && is_letters(text[1..2]) && (b.len() == 2 || b[2] == '/') {
+        return "${text[1..2]}:/${if b.len() > 3 { text[3..text.len()].clone() } else { "" }}"
+    }
+    text.clone()
+}
+
+// The real place of a path, with all links followed. The second value is false when nobody can know it.
+fn real_path(folder: str, text: str) -> (str, bool) needs { std.sys.Fs } {
+    let full = std.path.normalize_in(std.path.host_flavor(), join(folder, native_path(text)))
+    let r: Result<str, std.sys.IoError> = try std.sys.Fs.resolve(full)
+    if r is .Ok(real) { (real.clone(), true) } else { (full, false) }
+}
+
+fn is_inside(project: str, path: str) -> bool { std.path.is_under_in(std.path.host_flavor(), join(path, "x"), project) }
+
+// The names below the project folder.
+fn names_below(project: str, path: str) -> Vec<str> {
+    if path.len() <= project.len() { return [] }
+    let rest = path[project.len()..path.len()].clone()
+    if on_windows() { rest = rest.replace("\\", "/") }
+    [n.clone() for n in rest.split("/") if !n.is_empty()]
+}
+
+// Windows ignores dots and spaces at the end of a name, and "PROGRA~1" can be a short second name.
+// Such a name can be a link, and `resolve` does not see it.
+fn has_second_name(folder: str, names: Vec<str>) -> bool needs { std.sys.Fs } {
+    if !on_windows() { return false }
+    let at = folder.clone()
+    for n in names {
+        let end = n.len()
+        while end > 0 && has_byte(". ", std.bytes.of_str(n)[end - 1]) { end -= 1 }
+        if end < n.len() && (end == 0 || is_here(join(at, n[0..end].clone()))) { return true }
+        let next = join(at, n)
+        if n.contains("~") && is_here(next) { return true }
+        at = next
+    }
+    false
+}
+
+// Whether a word of a command stays in the project, also when the shell completes `*` in it.
+fn stays_inside(folder: str, word: str, project: str) -> bool needs { std.sys.Fs } {
+    let (real, known) = real_path(folder, word)
+    if !known || !is_inside(project, real) { return false }
+    let full = join(folder, native_path(word))
+    // A program follows a link before it goes up with `..`, and the text alone does not show this.
+    let r: Result<str, std.sys.IoError> = try std.sys.Fs.resolve(full)
+    let .Ok(walked) = r else { return false }
+    if !is_inside(project, walked) { return false }
+    let normal = std.path.normalize_in(std.path.host_flavor(), full)
+    if !is_inside(project, normal) { return false }
+    let names = names_below(project, normal)
+    if has_second_name(project, names) { return false }
+    if !has_any(word, "*?[") { return true }
+    let budget: u64 = 2000
+    no_link_fits(project, names, 0, false, mut budget)
+}
+
+// False when a name with `*` can be a link, because the link can lead out of the project.
+fn no_link_fits(dir: str, names: Vec<str>, i: u64, after_star: bool, mut budget: u64) -> bool needs { std.sys.Fs } {
+    if i == names.len() { return true }
+    let name = names[i].clone()
+    if !has_any(name, "*?[") {
+        let next = join(dir, name)
+        if after_star && is_link(next) { return false }
+        return no_link_fits(next, names, i + 1, after_star, mut budget)
+    }
+    if name.contains("**") { return false }
+    let all = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return true }
+    for e in all {
+        if budget == 0 { return false }
+        budget -= 1
+        if !can_fit(name, e.name) { continue }
+        if e.kind is .Symlink { return false }
+        if e.kind is .Dir { if !no_link_fits(join(dir, e.name), names, i + 1, true, mut budget) { return false } }
+    }
+    true
+}
+
+fn is_link(path: str) -> bool needs { std.sys.Fs } { try { std.sys.Fs.stat(path)?.kind is .Symlink } catch { std.sys.IoError { .. } => false } }
+
+// Compares only the text before the first and after the last special character. True when it is not sure.
+fn can_fit(pattern: str, name: str) -> bool {
+    let (p, n) = (pattern.lower(), name.lower())
+    let start = p.skip_bytes(0) { b => b != '*' && b != '?' && b != '[' && b != '\\' }
+    if !n.starts_with(p[0..start]) { return false }
+    if has_any(p, "[]?\\") { return true }
+    let end = try { p.rfind("*")? + 1 } catch { std.NotFound {} => p.len() }
+    n.ends_with(p[end..p.len()])
+}
+
+@derive(Copy, Eq, Show)
+enum Scope { Session, Project, Global }
+
+// The saved answers. Project rules stay in the user's config, so a repo cannot give itself permission.
+struct Rules {
+    deny: Vec<str> = [],
+    ask_for_reads: bool = false,
+    global: Vec<str> = [],
+    projects: Vec<(str, Vec<str>)> = [],
+    session: Vec<(str, Vec<str>)> = [],
+    config: str = "",
+    session_file: str = "",
+}
+
+fn Rules.load(config: str, session: Option<str>) -> Rules needs { std.sys.Fs } fails { std.sys.IoError, toml.Error } {
+    let c = Config.load(config)?
+    let r = Rules { deny: c.deny.clone(), ask_for_reads: c.ask_for_reads, global: c.allow.clone(), projects: c.projects.clone(), config: config.clone() }
+    if session is .Some(d) {
+        r.session_file = join(d, "allowed")
+        for m in members(json_of(get(r.session_file) ?? "")) { r.session.push((m.0.clone(), [x.as_str() ?? "" for x in items(m.1)])) }
+    }
+    r
+}
+
+fn rules_for(all: Vec<(str, Vec<str>)>, project: str) -> Vec<str> {
+    for p in all { if p.0 == project { return p.1.clone() } }
+    []
+}
+
+fn Rules.allows(r: Rules, project: str, rule: str) -> bool {
+    r.global.contains(rule) || rules_for(r.projects, project).contains(rule) || rules_for(r.session, project).contains(rule)
+}
+
+fn Rules.add(mut r: Rules, project: str, rule: str, scope: Scope) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, toml.Error } {
+    if scope is .Session {
+        let all = rules_for(r.session, project)
+        if !all.contains(rule) { all.push(rule.clone()) }
+        r.session.retain { p => p.0 != project }
+        r.session.push((project.clone(), all))
+        if r.session_file.is_empty() { return }
+        let text = ["${json(p.0)}:[${std.text.join([json(x) for x in p.1], ",")}]" for p in r.session]
+        save(r.session_file, "{${std.text.join(text, ",")}}")?
+        return
+    }
+    if r.config.is_empty() { return }
+    // Read again, because another shell can have changed the file.
+    let c = Config.load(r.config)?
+    let place: Option<str> = if scope is .Global { .None } else { .Some(project.clone()) }
+    let all = if scope is .Global { c.allow.clone() } else { rules_for(c.projects, project) }
+    if !all.contains(rule) {
+        all.push(rule.clone())
+        c.set_rules(place, all)?
+        c.save()?
+    }
+    r.global = c.allow.clone()
+    r.projects = c.projects.clone()
+}
+
+// The git folder around `folder`, or `folder` itself. Never the home folder or one around it.
+fn project_of(folder: str, home: str) -> str needs { std.sys.Fs } {
+    for d in around(folder) {
+        if is_here(join(d, ".git")) { return if is_inside(d, home) { folder.clone() } else { d.clone() } }
+    }
+    folder.clone()
+}
