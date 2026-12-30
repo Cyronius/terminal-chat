@@ -60,6 +60,16 @@ mod unix {
         });
     }
 
+    pub fn on_interrupt() {
+        use signal_hook::consts::{SIGINT, SIGQUIT, SIGTSTP};
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            for s in [SIGINT, SIGQUIT, SIGTSTP] {
+                let _ = unsafe { signal_hook::low_level::register(s, move || crate::ui::interrupted(s)) };
+            }
+        });
+    }
+
     pub fn from_explorer() -> Option<String> {
         None
     }
@@ -174,6 +184,18 @@ mod windows {
     pub fn delete_on_close(dir: &std::path::Path) {
         let _ = SESSION.set(dir.into());
         unsafe { SetConsoleCtrlHandler(Some(closing), 1) };
+    }
+
+    unsafe extern "system" fn interrupted(_: u32) -> i32 {
+        crate::ui::interrupted();
+        0
+    }
+
+    pub fn on_interrupt() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| unsafe {
+            SetConsoleCtrlHandler(Some(interrupted), 1);
+        });
     }
 
     // The text after `a` in the address bar of Explorer, with its quotes, which normal arguments lose.

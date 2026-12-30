@@ -113,6 +113,7 @@ fn main() {
             1
         }
     };
+    ui::show_cursor();
     std::process::exit(code);
 }
 
@@ -413,6 +414,7 @@ fn start(program: &[String], question: Option<String>) -> Result<i32> {
     if !console::is_terminal() {
         return Ok(1);
     }
+    ui::show_cursor();
     recorder::run(program, question)?;
     Ok(0)
 }

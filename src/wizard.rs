@@ -177,6 +177,7 @@ fn use_download(cfg: &mut Config) -> Result<Option<String>> {
 
 // Runs a program that shows its own progress.
 fn show_run(program: &Path, args: &[&str]) -> Result<()> {
+    ui::show_cursor();
     let done = std::process::Command::new(program).args(args).status()?;
     if !done.success() {
         bail!("{} {} failed with {done}", program.display(), args.join(" "));

@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Once};
 use std::time::Duration;
 
-pub const BRAND: &str = "\x1b[1;30;46m A \x1b[0m";
+pub const BRAND: &str = "\x1b[1;36ma\x1b[0m";
 const DIM: &str = "\x1b[2m";
 const BOLD: &str = "\x1b[1m";
 const ACCENT: &str = "\x1b[36m";
@@ -141,8 +141,6 @@ impl Raw {
 
 impl Drop for Raw {
     fn drop(&mut self) {
-        print!("\x1b[?25h");
-        let _ = stdout().flush();
         let _ = terminal::disable_raw_mode();
     }
 }
@@ -198,12 +196,13 @@ pub fn check(title: &str, rows: &[Row], marks: Vec<bool>) -> Result<Option<Vec<u
 
 fn show(mut list: List) -> Result<Option<Vec<usize>>> {
     let _raw = Raw::enter()?;
+    hide_cursor();
     let mut out = stdout();
     let mut drawn = 0;
     loop {
         let (w, h) = terminal::size()?;
         let lines = list.frame(w as usize, h as usize);
-        write!(out, "\x1b[?25l{}{}", erase(drawn), lines.join("\r\n"))?;
+        write!(out, "{}{}", erase(drawn), lines.join("\r\n"))?;
         out.flush()?;
         drawn = lines.len();
         let answer = match read()? {
@@ -245,13 +244,14 @@ pub fn complete(text: &str, names: &[String]) -> (String, Vec<String>) {
 // Tab completes one of `names` at the start of the line.
 pub fn line_with(prompt: &str, hidden: bool, names: &[String]) -> Result<Option<String>> {
     let _raw = Raw::enter()?;
+    show_cursor();
     let mut out = stdout();
     let mut text = String::new();
     let mut fits = Vec::new();
     loop {
         let shown = if hidden { "*".repeat(text.chars().count()) } else { text.clone() };
         let gap = if prompt.is_empty() { "" } else { " " };
-        let room = (terminal::size()?.0 as usize).saturating_sub(visible(prompt) + 7).max(1);
+        let room = (terminal::size()?.0 as usize).saturating_sub(visible(prompt) + 5).max(1);
         let skip = shown.chars().count().saturating_sub(room);
         let tail: String = shown.chars().skip(skip).collect();
         let room = room.saturating_sub(tail.chars().count() + 3);
@@ -292,8 +292,57 @@ pub fn say(text: &str) {
     println!("{BRAND} {text}");
 }
 
-// The brand A changes color while `a` waits. All frames have the same width.
-const COLORS: [u8; 16] = [51, 45, 39, 33, 63, 99, 135, 171, 207, 171, 135, 99, 63, 33, 39, 45];
+// The brand `a` tries on its accents while `a` waits. The usual terminal fonts have all of these.
+const LETTERS: &str = "aàầâấáảẩẫãẵẳắăằǎäåāaąạậặaα";
+const TICK: Duration = Duration::from_millis(100);
+const TICKS_PER_LETTER: usize = 2;
+
+static HIDDEN: AtomicBool = AtomicBool::new(false);
+
+fn cursor(code: &str) {
+    if stdout().is_terminal() {
+        print!("{code}");
+        let _ = stdout().flush();
+    } else {
+        eprint!("{code}");
+    }
+}
+
+// The cursor stays hidden until somebody can type again, also while the answer arrives.
+fn hide_cursor() {
+    if !HIDDEN.swap(true, Ordering::Relaxed) {
+        crate::console::on_interrupt();
+        cursor("\x1b[?25l");
+    }
+}
+
+pub fn show_cursor() {
+    if HIDDEN.swap(false, Ordering::Relaxed) {
+        cursor("\x1b[?25h");
+    }
+}
+
+// Ctrl+C ends the program without the normal exit.
+#[cfg(windows)]
+pub fn interrupted() {
+    if HIDDEN.load(Ordering::Relaxed) {
+        cursor("\x1b[?25h");
+    }
+}
+
+// A signal handler must not print in the normal way, because a lock can be busy.
+#[cfg(unix)]
+pub fn interrupted(signal: i32) {
+    let send = |code: &[u8]| unsafe {
+        if HIDDEN.load(Ordering::Relaxed) {
+            libc::write(if libc::isatty(1) == 1 { 1 } else { 2 }, code.as_ptr().cast(), code.len());
+        }
+    };
+    send(b"\x1b[?25h");
+    let _ = signal_hook::low_level::emulate_default_handler(signal);
+    // Only Ctrl+Z comes back here, after `fg`.
+    send(b"\x1b[?25l");
+}
 
 static STATUS: Mutex<Option<String>> = Mutex::new(None);
 
@@ -303,16 +352,22 @@ pub fn status(text: &str) {
     if !std::io::stderr().is_terminal() && std::env::var_os("A_ANIMATE").is_none() {
         return;
     }
+    hide_cursor();
     *STATUS.lock().unwrap() = Some(text.to_string());
     START.call_once(|| {
         std::thread::spawn(|| {
-            for n in (0..COLORS.len()).cycle() {
+            let mut shown = None;
+            for letter in LETTERS.chars().flat_map(|c| [c; TICKS_PER_LETTER]).cycle() {
                 // Holding the lock prevents a late frame after end_status().
-                if let Some(text) = &*STATUS.lock().unwrap() {
-                    eprint!("\r\x1b[K\x1b[1;30;48;5;{}m A {OFF} {DIM}{text}{OFF}", COLORS[n]);
+                let status = STATUS.lock().unwrap();
+                let next = status.clone().map(|text| (letter, text));
+                if let Some((letter, text)) = next.as_ref().filter(|_| next != shown) {
+                    eprint!("\r{} {DIM}{text}{OFF}\x1b[K", BRAND.replace('a', &letter.to_string()));
                     let _ = std::io::stderr().flush();
                 }
-                std::thread::sleep(Duration::from_millis(90));
+                drop(status);
+                shown = next;
+                std::thread::sleep(TICK);
             }
         });
     });

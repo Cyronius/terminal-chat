@@ -2,7 +2,7 @@
 import json, sys
 from PIL import Image, ImageDraw, ImageFont
 d = json.load(open(sys.argv[1], encoding="utf-8")); out = sys.argv[3]
-SIZE, LINE, PAD, STEP, WAIT, LAST, SPEED, GAP = 24, 34, 28, .08, .5, 4.0, 1.3, .04
+SIZE, LINE, PAD, STEP, WAIT, LAST, SPEED, GAP = 24, 34, 28, .08, 0, 4.0, 1.3, .04
 BG, FG = (8, 11, 15), (222, 226, 231)
 BASE = ["15191e", "e8605b", "7ccd8e", "d9b25f", "6ea8e6", "c08be0", "5fc7cf", "dee2e7", "82878e", "fb9890", "9be0aa", "ecca84", "93c0f0", "d5aaf0", "8adce2", "ffffff"]
 
@@ -35,7 +35,7 @@ def draw(s):
         x, y = at(*s["cursor"]); g.rectangle((round(x), y + 3, round(x + CELL) - 1, y + LINE - 4), fill=rgb(8, FG))
     return im
 
-# The spinner shows for WAIT seconds, and the words of an answer come at most GAP seconds apart.
+# The spinner shows for WAIT seconds, so 0 hides it, and the words of an answer come at most GAP seconds apart.
 waits = lambda s: any(c[4] is not None for c in s["cells"])
 screens, marks = d["screens"], d["marks"]
 start, end, now, waited, answers, shown = marks[1][0], marks[-1][0], 0.0, 0.0, False, []

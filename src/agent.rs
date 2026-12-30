@@ -45,6 +45,7 @@ fn hand_off(p: &Profile, context: &str, task: &str) -> Result<String> {
         format!("{} has no interface that `a` can open", p.command[0])
     })?;
     let program = which::which(&words[0]).with_context(|| format!("{} is not installed", words[0]))?;
+    ui::show_cursor();
     let code = std::process::Command::new(program).args(&words[1..]).status()?;
     Ok(format!("The user worked in {}. Task: {task}\n[{code}]", words[0]))
 }

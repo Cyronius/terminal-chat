@@ -154,10 +154,10 @@ The first question with no model set up opens a one-screen wizard. `a --init` ne
 - `a @codex <question>` already names an agent, so it skips the wizard.
 - If you cancel, nothing is sent and nothing is saved. The next question opens the wizard again.
 
-### ASK-BRAND: The animated A
+### ASK-BRAND: The animated a
 **Verification:** manual
 
-The A changes color while `a` searches, downloads, starts a server or waits for an answer. It disappears when the answer starts.
+The `a` is a lowercase letter in cyan, without a background color. It changes to its versions with accents, such as á, ẫ and å, and keeps its color, while `a` searches, downloads, starts a server or waits for an answer. It disappears when the answer starts. The cursor is hidden until the user can type again, also after Ctrl+C.
 
 ### ASK-PROFILE-DETECT: Find agents and models
 **Verification:** test

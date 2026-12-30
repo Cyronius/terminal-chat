@@ -251,9 +251,9 @@ fn serve(mut s: TcpStream, seen: Arc<Mutex<serde_json::Value>>) {
         if v["tools"].is_array() {
             return reply("200 OK", script(&v).as_bytes());
         }
-        std::thread::sleep(Duration::from_millis(400));
         let mut t = String::new();
         let question = v["messages"][1]["content"].as_str().unwrap_or("").split("Question: ").nth(1).unwrap_or("").to_string();
+        std::thread::sleep(Duration::from_millis(if question.starts_with("slow") { 3000 } else { 400 }));
         let again = v["messages"][3]["content"].as_str().unwrap_or("");
         let end = match question.split_whitespace().next() {
             Some("suggest") => "\n$ echo it-was \"sug gested\"",
@@ -445,6 +445,7 @@ fn main() {
         t.settle(700);
         r.check("the answer appears with the model name", ok && t.text().contains("fake: The answer"), &t);
         r.check("thinking and status text are hidden", !t.text().contains("SECRET") && !t.text().contains("is reading"), &t);
+        r.check("the cursor is visible after the answer", !t.screen.screen().hide_cursor(), &t);
         r.check("the question arrives", fake.question() == "why did that fail", &t);
         let s = fake.session();
         r.check("the session has the command, output and exit code", s.contains("$ git nosuchcommand\ngit: 'nosuchcommand' is not a git command") && s.contains("[exit code 1]"), &t);
@@ -500,6 +501,15 @@ fn main() {
         r.check("output longer than the screen is complete", ok, &t);
 
         t.clear();
+        t.type_("a slow one\r");
+        let ok = t.until(5, |t| t.text().contains("is reading") && t.screen.screen().hide_cursor());
+        r.check("the cursor is hidden while `a` waits", ok, &t);
+        t.keys("\x03");
+        let ok = t.until(2, |t| !t.screen.screen().hide_cursor());
+        r.check("Ctrl+C during the wait shows the cursor again", ok, &t);
+        t.settle(700);
+
+        t.clear();
         let ok = ctrl_c(&mut t, bash);
         r.check("Ctrl+C stops a command", ok, &t);
 
@@ -523,6 +533,15 @@ fn main() {
             println!("        before: {before:?}\n        after:  {:?}", t.text());
         }
         r.check("python's screen returns", t.text().trim_end() == before.trim_end(), &t);
+        t.keys("\x1ba");
+        t.settle(400);
+        t.type_("slow two\r");
+        let ok = t.until(5, |t| t.text().contains("is reading") && t.screen.screen().hide_cursor());
+        r.check("the hotkey screen hides the cursor while it waits", ok, &t);
+        t.keys("\x1b");
+        let ok = t.until(2, |t| !t.screen.screen().hide_cursor() && !t.text().contains("is reading"));
+        r.check("Esc during that wait shows the cursor again", ok, &t);
+        t.settle(500);
         t.type_("print(6*7)\r");
         r.check("python continues", t.sees("\n42"), &t);
         t.type_("exit()\r");
