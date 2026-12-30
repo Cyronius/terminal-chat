@@ -434,7 +434,10 @@ fn only_reads(name: &str, args: &[&str], shell: Kind) -> bool {
         "grep" => !options().any(|a| short(a, "R") || long(a, &["--dereference-recursive"])),
         "pwd" | "true" | "false" | "seq" | "tr" | "printf" | "echo" | "head" | "tail" | "wc" | "cut" | "stat" | "basename" | "dirname" | "which" => true,
         _ if shell == Kind::PowerShell => false,
-        "ls" | "cat" | "nl" | "tac" | "rev" | "fold" | "comm" | "cmp" | "diff" | "realpath" | "readlink" | "du" => true,
+        // With these options, they follow links out of the project.
+        "ls" | "du" => !options().any(|a| short(a, "LH") || long(a, &["--dereference", "--dereference-args", "--dereference-command-line"])),
+        "diff" => !options().any(|a| short(a, "r") || long(a, &["--recursive"])),
+        "cat" | "nl" | "tac" | "rev" | "fold" | "comm" | "cmp" | "realpath" | "readlink" => true,
         "sort" => !options().any(|a| short(a, "oT") || long(a, &["--output", "--compress-program", "--temporary-directory", "--files0-from"])),
         "uniq" => names() <= 1,
         // Only the form that prints lines, because other sed scripts can write files and run programs.

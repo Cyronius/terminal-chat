@@ -110,9 +110,9 @@ fn arg<'a>(args: &'a Value, name: &str) -> Result<&'a str> {
 
 impl Tools {
     pub fn new(folder: PathBuf, rules: Rules) -> Tools {
-        let real = |p: PathBuf| plain(&p.canonicalize().unwrap_or(p));
-        let folder = real(folder);
-        let project = permit::project_of(&folder, &real(crate::config::home()));
+        let known = |p: PathBuf| plain(&p.canonicalize().unwrap_or(p));
+        let folder = known(folder);
+        let project = permit::project_of(&folder, &known(crate::config::home()));
         let skills = skills::find(&project, &crate::config::home());
         Tools { folder, project, rules, skills, mcp: Mcp::default(), outputs: None, loaded: Vec::new(), refused: Refused::default(), seen: HashMap::new() }
     }
@@ -129,32 +129,30 @@ impl Tools {
     }
 
     fn path_from(&self, folder: &Path, text: &str) -> PathBuf {
-        let mut full = PathBuf::new();
-        for c in folder.join(native(text)).components() {
-            match c {
-                Component::ParentDir => {
-                    full.pop();
-                }
-                Component::CurDir => {}
-                c => full.push(c),
-            }
-        }
-        for a in full.clone().ancestors() {
-            if let Ok(real) = a.canonicalize() {
-                let rest = full.strip_prefix(a).unwrap_or(Path::new(""));
-                let real = plain(&real);
-                return if rest.as_os_str().is_empty() { real } else { real.join(rest) };
-            }
-        }
-        full
+        let full = fold(&folder.join(native(text)));
+        real(&full).unwrap_or(full)
     }
 
     fn inside(&self, path: &Path) -> bool {
         path.starts_with(&self.project)
     }
 
+    // Git starts programs that files in .git name. On Windows, "x:y" is a second name for a part of x.
+    fn may_edit(&self, path: &Path) -> bool {
+        let Ok(rest) = path.strip_prefix(&self.project) else { return false };
+        !rest.components().any(|c| c.as_os_str().eq_ignore_ascii_case(".git") || (cfg!(windows) && c.as_os_str().to_string_lossy().contains(':')))
+    }
+
+    // Windows removes `..` before it follows a link, and other programs do it after that. So both places must be in the project.
+    fn stays_inside(&self, folder: &Path, word: &str) -> bool {
+        let full = folder.join(native(word));
+        let folded = fold(&full);
+        let Ok(rest) = folded.strip_prefix(&self.project) else { return false };
+        [&full, &folded].iter().all(|p| real(p).is_some_and(|p| self.inside(&p))) && (!word.contains(['*', '?', '[']) || no_link_fits(&self.project, rest))
+    }
+
     fn only_reads(&self, parsed: &permit::Parsed, shell: shells::Kind) -> bool {
-        parsed.read_only(shell, &self.folder, &|from, p| self.inside(&self.path_from(from, p)))
+        parsed.read_only(shell, &self.folder, &|from, p| self.stays_inside(from, p))
     }
 
     #[cfg(test)]
@@ -181,10 +179,7 @@ impl Tools {
             "read_file" | "list_folder" | "search" if self.inside(&path) || self.loaded.iter().any(|f| path.starts_with(f)) => {
                 return Permission::Allow;
             }
-            // Git starts programs that files in .git name.
-            "edit_file" | "write_file" if self.inside(&path) && !path.components().any(|c| c.as_os_str().eq_ignore_ascii_case(".git")) => {
-                Some(EDITS.to_string())
-            }
+            "edit_file" | "write_file" if self.may_edit(&path) => Some(EDITS.to_string()),
             "run" => {
                 let command = args["command"].as_str().unwrap_or("");
                 let shell = shells::current();
@@ -349,6 +344,100 @@ fn plain(p: &Path) -> PathBuf {
     }
 }
 
+fn fold(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in path.components() {
+        match c {
+            Component::ParentDir => drop(out.pop()),
+            Component::CurDir => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+// The place where a program arrives, also when the last part does not exist yet. None when nobody can know it.
+fn real(path: &Path) -> Option<PathBuf> {
+    let mut out = PathBuf::new();
+    let mut next: Vec<PathBuf> = path.components().rev().map(|c| c.as_os_str().into()).collect();
+    let mut links = 0;
+    while let Some(part) = next.pop() {
+        match part.components().next()? {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.is_dir() {
+                    return None;
+                }
+                out.pop();
+            }
+            Component::Normal(_) if std::fs::symlink_metadata(out.join(&part)).is_ok_and(|m| m.is_symlink()) => {
+                links += 1;
+                if links > 40 {
+                    return None;
+                }
+                let to = std::fs::read_link(out.join(&part)).ok()?;
+                next.extend(plain(&to).components().rev().map(|c| PathBuf::from(c.as_os_str())));
+            }
+            _ => out.push(part),
+        }
+    }
+    // No links are left, but on Windows a name can have another form, such as PROGRA~1.
+    let known = out.ancestors().find_map(|a| Some((a, plain(&a.canonicalize().ok()?))));
+    Some(match known {
+        Some((a, full)) if a != out => full.join(out.strip_prefix(a).ok()?),
+        Some((_, full)) => full,
+        None => out,
+    })
+}
+
+// False when a name with `*` can match a link, because the link can lead out of the project.
+fn no_link_fits(project: &Path, rest: &Path) -> bool {
+    let special = |n: &str| n.contains(['*', '?', '[']);
+    let mut folders = vec![project.to_path_buf()];
+    let mut after_star = false;
+    let mut seen = 0;
+    for name in rest.iter().map(|n| n.to_string_lossy()) {
+        if name.contains("**") {
+            return false;
+        }
+        let mut found = Vec::new();
+        for f in &folders {
+            if !special(&name) {
+                let one = f.join(&*name);
+                if after_star && one.is_symlink() {
+                    return false;
+                }
+                found.push(one);
+                continue;
+            }
+            for e in std::fs::read_dir(f).into_iter().flatten().flatten() {
+                seen += 1;
+                if seen > 2000 {
+                    return false;
+                }
+                if !can_fit(&name, &e.file_name().to_string_lossy()) {
+                    continue;
+                }
+                match e.file_type() {
+                    Ok(t) if !t.is_symlink() => found.extend(t.is_dir().then(|| e.path())),
+                    _ => return false,
+                }
+            }
+        }
+        after_star |= special(&name);
+        folders = found;
+    }
+    true
+}
+
+// Compares only the text before the first and after the last special character. True when it is not sure.
+fn can_fit(pattern: &str, name: &str) -> bool {
+    let (p, n) = (pattern.to_lowercase(), name.to_lowercase());
+    let start = p.find(['*', '?', '[', '\\']).unwrap_or(p.len());
+    let sure = !p.contains(['?', '[', ']', '\\']);
+    n.starts_with(&p[..start]) && (!sure || n.ends_with(p.rsplit('*').next().unwrap_or("")))
+}
+
 // Git Bash writes C:\x as /c/x.
 fn native(text: &str) -> String {
     let b = text.as_bytes();
@@ -484,6 +573,67 @@ mod tests {
         }
         assert_eq!(t.permission("write_file", &json!({"path": "../x"})), Permission::Ask(None));
         assert_eq!(t.permission("unknown", &json!({})), Permission::Ask(None));
+    }
+
+    // Traces: ASK-AGENT-PERMISSION
+    #[cfg(unix)]
+    #[test]
+    fn a_link_does_not_lead_a_tool_out_of_the_project() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("project");
+        std::fs::create_dir_all(p.join("sub")).unwrap();
+        std::fs::create_dir_all(d.path().join("private/deep")).unwrap();
+        std::fs::write(d.path().join("private/key"), "secret").unwrap();
+        std::fs::write(p.join("sub/b.txt"), "x").unwrap();
+        for (to, name) in [("../private", "link"), ("../private/deep", "deep"), ("../private/new", "later"), ("later", "twice"), ("loop", "loop"), ("sub", "near")] {
+            std::os::unix::fs::symlink(to, p.join(name)).unwrap();
+        }
+        let mut t = Tools::new(p.clone(), Rules::default());
+        t.rules.add(&t.project.clone(), EDITS, crate::permit::Scope::Session).unwrap();
+        for path in ["link/key", "later", "twice", "link/new/x"] {
+            assert_eq!(t.permission("write_file", &json!({"path": path})), Permission::Ask(None), "{path}");
+            assert_eq!(t.permission("read_file", &json!({"path": path})), Permission::Ask(None), "{path}");
+        }
+        for path in ["sub/b.txt", "near/b.txt", "new/x.txt"] {
+            assert_eq!(t.permission("write_file", &json!({"path": path})), Permission::Allow, "{path}");
+        }
+        let free = |c: &str| t.reads_only(c, shells::Kind::Bash);
+        for c in ["cat deep/../key", "cat link/key", "cat l*/key", "cat */key", "cat **/key", "cat [l]ink/key", "cat later", "cat loop", "cd deep && cat ../key", "ls -L", "diff -r sub ."] {
+            assert!(!free(c), "{c}");
+        }
+        for c in ["cat sub/b.txt", "cat near/b.txt", "cat sub/*", "cat s*/b.txt", "cat sub/../sub/b.txt", "cd sub && cat b.txt", "cat nothing.txt"] {
+            assert!(free(c), "{c}");
+        }
+    }
+
+    // Traces: ASK-AGENT-PERMISSION
+    #[cfg(windows)]
+    #[test]
+    fn a_junction_does_not_lead_a_tool_out_of_the_project() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("project");
+        std::fs::create_dir_all(p.join("sub")).unwrap();
+        std::fs::create_dir_all(p.join(".git")).unwrap();
+        std::fs::create_dir_all(d.path().join("private/deep")).unwrap();
+        for (name, to) in [("deep", "private/deep"), ("later", "private/new")] {
+            let to = d.path().join(to).to_string_lossy().replace('/', "\\");
+            let done = Command::new("cmd").args(["/c", "mklink", "/J"]).arg(p.join(name)).arg(to).output().unwrap();
+            assert!(done.status.success());
+        }
+        let mut t = Tools::new(p.clone(), Rules::default());
+        t.rules.add(&t.project.clone(), EDITS, crate::permit::Scope::Session).unwrap();
+        for path in ["deep/x", "later/x", ".git/config", ".git::$INDEX_ALLOCATION/config", "sub/a.txt:b"] {
+            assert_eq!(t.permission("write_file", &json!({"path": path})), Permission::Ask(None), "{path}");
+        }
+        assert_eq!(t.permission("write_file", &json!({"path": "sub/a.txt"})), Permission::Allow);
+        for k in [shells::Kind::Bash, shells::Kind::PowerShell] {
+            for c in ["cat deep/x", "cat deep/../key", "cat d*/x", "cat later/x"] {
+                assert!(!t.reads_only(c, k), "{c}");
+            }
+            for c in ["cat sub/a.txt", "cat sub/*", "cat s*/a.txt"] {
+                assert!(t.reads_only(c, k), "{c}");
+            }
+        }
     }
 
     // Traces: ASK-PERM-SCOPE

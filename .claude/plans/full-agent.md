@@ -75,6 +75,7 @@ a -a                               short form
 - "Always" covers the exact command. For programs with subcommands, such as `git status`, it covers that subcommand. It never covers a command with `;`, `&&`, `|`, `>` or a substitution.
 - A deny list in the config file wins over every other rule.
 - Without a real terminal, every request is refused.
+- A command or a file tool never leaves the project through a link without a question. This is also true for `..` after a link, for `*` that matches a link, and for a link without a target.
 
 ### ASK-AGENT-EXTEND: Skills and MCP
 **Applies to:** terminal-chat
