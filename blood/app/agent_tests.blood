@@ -515,7 +515,7 @@ test "program servers of both protocols work" {
                 match r { .Ok(x) => x.clone(), .Err(e) => e.text.clone() }
             }
             Mcp.close(move m)
-            assert notes == ["gone: a-program-that-does-not-exist is not installed"]
+            assert notes == ["MCP server gone: a-program-that-does-not-exist is not installed"]
             assert names == ["p__say", "q__say"]
             assert got == [if kind == "new" { "w" } else { "w root" }, "q"]
             assert slow == "stopped by the user"

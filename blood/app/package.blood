@@ -1,6 +1,6 @@
 Package {
     name: "app"
-    version: "0.1.5"
+    version: "0.2.0"
     entry: "app.main"
     ffi: Ffi {
         symbols: [
@@ -15,6 +15,8 @@ Package {
             "tcgetattr", "tcsetattr", "cfmakeraw", "isatty", "getppid", "getsid", "waitid", "chdir",
             "SetCurrentDirectoryW", "GetNumberOfConsoleInputEvents", "ReadConsoleInputW", "poll",
         ]
+        // A new Windows has the C runtime, but not VCRUNTIME140.dll, so that part goes into the program.
+        windows: Link { libs: ["libvcruntime"] }
     }
     deps: [
         Dep { name: "core" }

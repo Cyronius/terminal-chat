@@ -93,12 +93,13 @@ pub struct Printer<'a> {
     pub started: bool,
     all: String,
     silent: bool,
+    open: bool,
     wrap: ui::Wrap,
 }
 
 impl<'a> Printer<'a> {
     pub fn new(name: &'a str) -> Printer<'a> {
-        Printer { name, started: false, all: String::new(), silent: false, wrap: ui::Wrap::new(name.chars().count() + 2) }
+        Printer { name, started: false, all: String::new(), silent: false, open: false, wrap: ui::Wrap::new(name.chars().count() + 2) }
     }
 
     pub fn silent(name: &'a str) -> Printer<'a> {
@@ -110,8 +111,8 @@ impl<'a> Printer<'a> {
         if t.is_empty() || self.silent {
             return;
         }
+        ui::end_status();
         if !self.started {
-            ui::end_status();
             print!("\x1b[1;36m{}:\x1b[0m ", self.name);
             self.started = true;
         }
@@ -119,6 +120,15 @@ impl<'a> Printer<'a> {
         // A model must not control the terminal.
         print!("{}", self.wrap.push(&crate::tools::show(t)));
         let _ = std::io::stdout().flush();
+        self.open = !t.ends_with('\n');
+    }
+
+    // The status line replaces the line of the cursor, so the text needs its own line first.
+    pub fn end_line(&mut self) {
+        if std::mem::take(&mut self.open) {
+            print!("{}", self.wrap.push("\n"));
+            let _ = std::io::stdout().flush();
+        }
     }
 }
 
@@ -249,6 +259,7 @@ pub fn chat(name: &str, p: &Profile, messages: &[Value], tools: Option<&Value>, 
             reply.text.push_str(&t);
         }
         if add_calls(&mut reply.calls, &delta["tool_calls"]) {
+            out.end_line();
             ui::status(&format!("{name} is preparing a step..."));
         }
     }

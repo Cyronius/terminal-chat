@@ -1,2 +1,4 @@
 # The shell scripts inside the Blood files need LF, also on Windows
 blood/** text=auto eol=lf
+*.sh text eol=lf
+packaging/arch/* text eol=lf

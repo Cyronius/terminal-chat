@@ -58,7 +58,7 @@ fn Mcp.start(servers: Vec<(str, Server)>, home: str, folder: str, mut notes: Vec
         let got: Result<Start, Trouble> = try start_of(x.0, real, folder)
         match got {
             .Ok(p) => starts.push((p.clone(), x.1.tools.clone())),
-            .Err(e) => notes.push("${x.0}: ${e.text}"),
+            .Err(e) => notes.push("MCP server ${x.0}: ${e.text}"),
         }
     }
     let m = Mcp.none()
@@ -89,7 +89,7 @@ fn open_from(starts: Vec<(Start, Vec<str>)>, i: u64, mut m: Mcp, mut notes: Vec<
         }
         .Err(e) => {
             let std.sys.Thread.SpawnError { .. } = move e
-            notes.push("${starts[i].0.name}: the system has no more threads")
+            notes.push("MCP server ${starts[i].0.name}: the system has no more threads")
             open_from(starts, i + 1, mut m, mut notes, mut s)
         }
     }
@@ -112,7 +112,7 @@ fn Mcp.add_tool(mut m: Mcp, move t: McpTool) { if !(m.tools.any { x => x.full ==
 fn Mcp.add(mut m: Mcp, move o: Opened, server: str, only: Vec<str>, mut notes: Vec<str>) needs { std.sys.Process } {
     let Opened { link, tools, trouble } = move o
     if !trouble.is_empty() {
-        notes.push("${server}: ${trouble}")
+        notes.push("MCP server ${server}: ${trouble}")
         Link.close(move link)
         return
     }
@@ -312,7 +312,7 @@ fn Link.greet(mut l: Link) -> Vec<std.json.Value> needs { std.sys.Process } fail
     tools
 }
 
-const CLIENT: str = "{\"name\":\"a\",\"version\":\"0.1.5\"}"
+const CLIENT: str = "{\"name\":\"a\",\"version\":\"${VERSION}\"}"
 
 // The message of one request, with its number.
 fn Link.message(mut l: Link, method: str, params: str) -> str {

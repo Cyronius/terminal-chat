@@ -85,7 +85,7 @@ fn built_in(name: &str, p: &Profile, rules: Rules, servers: &mcp::Servers, conte
         ui::status("Starting MCP servers...");
         let (mcp, notes) = Mcp::start(servers, &home(), &tools.folder);
         ui::end_status();
-        notes.iter().for_each(|n| ui::hint(&format!("MCP server {}", show(n))));
+        notes.iter().for_each(|n| ui::hint(&show(n)));
         tools.mcp = mcp;
     }
     let known = skills::list(&tools.skills);
@@ -166,9 +166,7 @@ fn turn(name: &str, p: &Profile, messages: &mut Vec<Value>, tools: &mut Tools) -
             }
             r => r?,
         };
-        if out.started {
-            println!();
-        }
+        out.end_line();
         if stopped {
             messages.push(json!({"role": "assistant", "content": format!("{text} [stopped by the user]")}));
             ui::end_status();

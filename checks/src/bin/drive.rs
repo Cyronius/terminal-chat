@@ -56,10 +56,16 @@ impl Term {
     }
 
     fn closes(&mut self) -> bool {
-        (0..80).any(|_| {
+        let end = Instant::now() + Duration::from_secs(8);
+        while Instant::now() < end {
+            if self.child.try_wait().ok().flatten().is_some() {
+                return true;
+            }
+            // Without output, `pump` can return at once.
             self.pump(Duration::from_millis(100));
-            self.child.try_wait().ok().flatten().is_some()
-        })
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        false
     }
 
     fn pump(&mut self, wait: Duration) -> bool {
@@ -305,6 +311,9 @@ fn script(v: &serde_json::Value) -> String {
     }
     if content.contains("make a file") {
         call("write_file", serde_json::json!({"path": "made.txt", "content": "line one\nline two\n"}))
+    } else if content.contains("explain and read") {
+        let text = serde_json::json!({"choices": [{"delta": {"content": "I look into the file first."}}]});
+        format!("data: {text}\n\n") + &call("read_file", serde_json::json!({"path": "made.txt"}))
     } else if content.contains("read it") {
         call("read_file", serde_json::json!({"path": "made.txt"}))
     } else if content.contains("is it there") {
@@ -342,8 +351,8 @@ impl Report {
 }
 
 fn main() {
-    let exe = std::env::current_exe().unwrap().parent().unwrap().with_file_name(if cfg!(windows) { "a.exe" } else { "a" });
-    let a = exe.to_str().unwrap();
+    let exe = std::env::var("A_EXE").expect("A_EXE must be the full path of the program");
+    let a = exe.as_str();
     // The calling shell can pass on a flag that makes programs ignore Ctrl+C.
     #[cfg(windows)]
     unsafe { windows_sys::Win32::System::Console::SetConsoleCtrlHandler(None, 0) };
@@ -374,6 +383,28 @@ fn main() {
         return;
     }
     let mut r = Report(0, 0);
+    if which == "long" || which == "many" {
+        let n = std::env::args().nth(2).and_then(|n| n.parse().ok()).unwrap_or(if which == "long" { 480 } else { 200 });
+        if which == "long" { long(a, n, &mut r) } else { many(a, n, &mut r) };
+        println!("{} passed, {} failed", r.0, r.1);
+        return;
+    }
+    if which == "download" {
+        download(a, &std::env::args().nth(2).expect("a folder"), &std::env::args().nth(3).unwrap_or_default(), &mut r);
+        println!("{} passed, {} failed", r.0, r.1);
+        return;
+    }
+    if which == "services" {
+        services(a, &std::env::args().nth(2).expect("the folder of `download`"), &mut r);
+        println!("{} passed, {} failed", r.0, r.1);
+        return;
+    }
+    if which == "remote" || which == "stop" {
+        let v: Vec<String> = std::env::args().collect();
+        if which == "remote" { remote(&v[2], &v[3], &mut r) } else { stop(a, &mut r) };
+        println!("{} passed, {} failed", r.0, r.1);
+        return;
+    }
     if which == "trial" {
         let v: Vec<String> = std::env::args().collect();
         return trial(a, &v[2], &v[3], std::path::Path::new(&v[4]));
@@ -561,8 +592,10 @@ fn main() {
         t.clear();
         let vim = if cfg!(unix) { "$(command -v vim nvim | head -1) -u NONE\r" } else if bash { "vim -u NONE\r" } else { "& 'C:\\Program Files\\Git\\usr\\bin\\vim.exe' -u NONE\r" };
         t.type_(vim);
+        t.until(10, |t| t.text().contains("\n~"));
         t.settle(1500);
         t.type_("ia test of vim");
+        t.until(5, |t| t.text().starts_with("a test of vim"));
         t.settle(300);
         let ok = t.text().starts_with("a test of vim") && !t.text().contains("a>");
         r.check("vim draws and gets 'a ' as text", ok, &t);
@@ -679,6 +712,401 @@ fn delays(a: &str) {
             let _ = t.child.kill();
         }
     }
+}
+
+// Memory in MB, threads, and open handles or files of a program.
+fn load(pid: u32) -> (f64, u32, u32) {
+    if cfg!(windows) {
+        let ask = format!("$p=Get-Process -Id {pid}; \"$($p.PrivateMemorySize64) $($p.Threads.Count) $($p.HandleCount)\"");
+        let out = std::process::Command::new("powershell.exe").args(["-NoProfile", "-Command", &ask]).output().unwrap();
+        let n: Vec<f64> = String::from_utf8_lossy(&out.stdout).split_whitespace().filter_map(|x| x.parse().ok()).collect();
+        return if n.len() == 3 { (n[0] / 1e6, n[1] as u32, n[2] as u32) } else { (0.0, 0, 0) };
+    }
+    let text = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
+    let get = |k: &str| text.lines().find_map(|l| l.strip_prefix(k)).and_then(|l| l.split_whitespace().next()?.parse::<f64>().ok()).unwrap_or(0.0);
+    let files = std::fs::read_dir(format!("/proc/{pid}/fd")).map_or(0, |d| d.count());
+    (get("RssAnon:") / 1e3, get("Threads:") as u32, files as u32)
+}
+
+fn alive(pid: u32) -> bool {
+    if cfg!(windows) {
+        let out = std::process::Command::new("tasklist.exe").args(["/NH", "/FI", &format!("PID eq {pid}")]).output().unwrap();
+        return String::from_utf8_lossy(&out.stdout).contains(&format!(" {pid} "));
+    }
+    // A program that ended, but that nobody asked about, has the state Z.
+    std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|s| !s.contains(") Z "))
+}
+
+fn quiet_home(d: &std::path::Path) -> (String, String) {
+    let (home, temp) = (d.join("home"), d.join("temp"));
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&temp).unwrap();
+    std::fs::write(home.join(".bashrc"), "PS1='$ '\nunset PROMPT_COMMAND\n").unwrap();
+    (home.to_str().unwrap().into(), temp.to_str().unwrap().into())
+}
+
+// Traces: ASK-RELEASE
+// One session with much output for `minutes`: memory, threads and speed must stay the same.
+fn long(a: &str, minutes: u32, r: &mut Report) {
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::System::Power::*;
+        // The computer must not sleep during this test. The request ends with this program.
+        SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED);
+    }
+    println!("A session of {minutes} minutes");
+    let fake = Fake::start();
+    let d = tempfile::tempdir().unwrap();
+    let (home, temp) = quiet_home(d.path());
+    config(d.path(), &fake.base);
+    let env = [("HOME", home.as_str()), ("A_CONFIG_DIR", d.path().to_str().unwrap()), ("TMP", temp.as_str()), ("TEMP", temp.as_str()), ("TMPDIR", temp.as_str())];
+    let mut t = Term::start(&[a, "--init", BASH], &env);
+    t.until(30, |t| t.text().contains("$ "));
+    t.settle(1500);
+    let pid = t.child.process_id().unwrap();
+    let start = Instant::now();
+    let (mut lost, mut unanswered, mut asked, mut n) = (0, 0, 0, 0u32);
+    let mut rows: Vec<(f64, u32, u32, f64)> = vec![];
+    let mut next = Duration::from_secs(60);
+    while start.elapsed().as_secs() < minutes as u64 * 60 {
+        n += 1;
+        t.type_(match n % 4 {
+            0 => "seq 1 4000\r",
+            1 => "for i in {1..300}; do printf '\\e[3%dm%s\\e[0m äöü 漢字 %d\\n' $((i%8)) color $i; done\r",
+            2 => "head -c 150000 /dev/urandom | base64 -w 3000\r",
+            _ => "ls -la /usr/bin | head -400\r",
+        });
+        t.settle(300);
+        t.type_(&format!("echo mark-$(({n}+0))-end\r"));
+        lost += !t.until(20, |t| t.text().contains(&format!("\nmark-{n}-end"))) as u32;
+        if n % 6 == 0 {
+            asked += 1;
+            t.settle(300);
+            t.type_(&format!("a question {n}\r"));
+            unanswered += !t.until(20, |_| fake.question() == format!("question {n}")) as u32;
+            t.settle(700);
+        }
+        if n % 9 == 0 {
+            let size = if n % 2 == 0 { (30, 90) } else { (40, 120) };
+            t.master.resize(PtySize { rows: size.0, cols: size.1, pixel_width: 0, pixel_height: 0 }).unwrap();
+            t.screen.screen_mut().set_size(size.0, size.1);
+            t.settle(700);
+        }
+        if n % 50 == 0 {
+            t.clear();
+        }
+        if start.elapsed() > next {
+            t.settle(300);
+            let ((mb, threads, handles), (delay, _)) = (load(pid), echo_delay(&mut t));
+            t.keys("\x03");
+            t.settle(300);
+            println!("  {:>4} min  round {n:>5}  {mb:>7.1} MB  {threads} threads  {handles} handles  key {delay:.1} ms  lost {lost}  unanswered {unanswered}", start.elapsed().as_secs() / 60);
+            rows.push((mb, threads, handles, delay));
+            next += Duration::from_secs(if rows.len() < 5 { 60 } else { 600 });
+        }
+        t.settle(1000);
+    }
+    let (first, last) = (rows[rows.len().min(5) - 1], rows[rows.len() - 1]);
+    r.check(&format!("no output is lost in {n} rounds: {lost}"), lost == 0, &t);
+    r.check(&format!("all {asked} questions arrive: {unanswered} did not"), unanswered == 0, &t);
+    r.check(&format!("memory stays: {:.1} and {:.1} MB", first.0, last.0), last.0 > 0.0 && last.0 < first.0 * 1.5 + 10.0, &t);
+    r.check(&format!("threads and handles stay: {}, {} and {}, {}", first.1, first.2, last.1, last.2), last.1 <= first.1 + 2 && last.2 <= first.2 + 20, &t);
+    r.check(&format!("the key delay stays: {:.1} and {:.1} ms", first.3, last.3), last.3 < first.3 + 3.0, &t);
+    t.type_("exit\r");
+    let ok = t.closes();
+    r.check("the session ends and its folder is gone", ok && std::fs::read_dir(&temp).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().starts_with("a-session")), &t);
+}
+
+// Traces: ASK-CLEAN
+// Sessions one after another, then ten at a time. Each second one ends because its window closes.
+fn many(a: &str, count: u32, r: &mut Report) {
+    println!("{count} sessions");
+    let d = tempfile::tempdir().unwrap();
+    let (home, temp) = quiet_home(d.path());
+    let env = [("HOME", home.as_str()), ("A_CONFIG_DIR", home.as_str()), ("TMP", temp.as_str()), ("TEMP", temp.as_str()), ("TMPDIR", temp.as_str())];
+    let sessions = || -> Vec<std::path::PathBuf> {
+        std::fs::read_dir(&temp).unwrap().flatten().map(|e| e.path()).filter(|p| p.file_name().unwrap().to_string_lossy().starts_with("a-session")).collect()
+    };
+    let (mut pids, mut bad, mut n) = (vec![], 0, 0);
+    let mut last = None;
+    while n < count {
+        let group = if n < count / 2 { 1 } else { 10 };
+        let mut open: Vec<Term> = (0..group).map(|_| Term::start(&[a, "--init", BASH], &env)).collect();
+        for t in &mut open {
+            bad += !t.until(30, |t| t.text().contains("$ ")) as u32;
+            pids.push(t.child.process_id().unwrap());
+        }
+        for s in sessions() {
+            pids.extend(std::fs::read_to_string(s.join("shell")).ok().and_then(|p| p.trim().parse::<u32>().ok()));
+        }
+        for mut t in open {
+            n += 1;
+            if n % 2 == 0 {
+                t.settle(100);
+                t.type_("exit\r");
+                bad += !t.closes() as u32;
+                last = Some(t);
+            }
+        }
+    }
+    std::thread::sleep(Duration::from_secs(5));
+    let t = last.unwrap();
+    pids.sort();
+    pids.dedup();
+    let left = pids.iter().filter(|p| alive(**p)).count();
+    r.check(&format!("all sessions start, and `exit` ends them: {bad} did not"), bad == 0, &t);
+    r.check(&format!("no process stays: {left} of {} did", pids.len()), left == 0 && pids.len() as u32 >= count, &t);
+    r.check(&format!("no folder stays: {} did", sessions().len()), sessions().is_empty(), &t);
+}
+
+// Opens the wizard and goes to the list of models to download.
+fn to_downloads(t: &mut Term) -> bool {
+    t.until(30, |t| t.text().contains("Set up a model"));
+    t.settle(500);
+    if t.text().contains("[x] Use a local") {
+        t.type_(" ");
+        t.keys("\x1b[B");
+        t.type_(" ");
+    }
+    t.type_("\r");
+    t.until(20, |t| t.text().contains("Which engine") || t.text().contains("Search Hugging Face"));
+    if t.text().contains("Which engine") {
+        t.type_("llama");
+        t.settle(300);
+        t.keys("\r");
+    }
+    t.until(20, |t| t.text().contains("Search Hugging Face"))
+}
+
+// Traces: ASK-SETUP, ASK-ENGINE
+// A real model and a real llama.cpp from the internet: the download stops and continues, and the model answers.
+fn download(a: &str, folder: &str, model: &str, r: &mut Report) {
+    println!("A real download");
+    let at = |n: &str| format!("{folder}/{n}");
+    for n in ["home", "cfg", "data"] {
+        std::fs::create_dir_all(at(n)).unwrap();
+    }
+    let (home, cfg, data) = (at("home"), at("cfg"), at("data"));
+    let env = [("HOME", home.as_str()), ("USERPROFILE", home.as_str()), ("A_CONFIG_DIR", cfg.as_str()), ("A_DATA_DIR", data.as_str())];
+    let mut t = Term::start(&[a, "--setup"], &env);
+    let ok = to_downloads(&mut t);
+    r.check("the list of models opens", ok, &t);
+    println!("{}", t.text().trim());
+    if model.is_empty() {
+        return;
+    }
+    t.type_(model);
+    t.settle(300);
+    t.keys("\r");
+    let ok = t.until(300, |t| t.text().contains("MB/s"));
+    t.settle(100);
+    let end = Instant::now() + Duration::from_secs(12);
+    while Instant::now() < end {
+        t.pump(Duration::from_millis(100));
+    }
+    r.check("the download shows its progress", ok, &t);
+    println!("{}", t.text().trim());
+    t.keys("\x03");
+    r.check("Ctrl+C stops it", t.closes(), &t);
+
+    let mut t = Term::start(&[a, "--setup"], &env);
+    to_downloads(&mut t);
+    t.type_(model);
+    t.settle(300);
+    t.keys("\r");
+    r.check("it checks the part that is already here", t.until(120, |t| t.text().contains("already here")), &t);
+    let ok = t.until(3000, |t| t.text().contains("Ready.") || t.text().contains("a: "));
+    r.check("the rest arrives and the checksum is correct", ok && t.text().contains("Ready."), &t);
+    println!("{}", t.text().trim());
+
+    let mut t = Term::start(&[a, "--init", BASH], &env);
+    t.sees("$ ");
+    t.settle(1500);
+    t.type_("a what is two plus two? answer with one word\r");
+    let ok = t.until(240, |t| t.text().to_lowercase().contains("four"));
+    t.settle(2000);
+    r.check("the model answers", ok, &t);
+    println!("{}", t.text().trim());
+}
+
+// Traces: ASK-MCP, ASK-SKILLS
+// A real skill from GitHub and real MCP servers, used by the real model that `download` saved.
+fn services(a: &str, folder: &str, r: &mut Report) {
+    const EVERYTHING: &str = "@modelcontextprotocol/server-everything@2.5.1";
+    println!("Real services");
+    let at = |n: &str| format!("{folder}/{n}");
+    let (home, cfg, data, npm, work) = (at("home"), at("cfg"), at("data"), at("npm"), at("work"));
+    std::fs::create_dir_all(&work).unwrap();
+    let env = [("HOME", home.as_str()), ("USERPROFILE", home.as_str()), ("A_CONFIG_DIR", cfg.as_str()), ("A_DATA_DIR", data.as_str()), ("npm_config_cache", npm.as_str()), ("npm_config_update_notifier", "false")];
+    std::fs::write(at("home/.bashrc"), "PS1='$ '\nunset PROMPT_COMMAND\n").unwrap();
+    // The settings as `download` left them, so that this check can run again.
+    let file = at("cfg/config.toml");
+    let saved = || std::fs::read_to_string(&file).unwrap();
+    std::fs::write(&file, saved().split("\n[mcp.").next().unwrap()).unwrap();
+    let _ = std::fs::remove_dir_all(at("home/.agents/skills/internal-comms"));
+    let mut t = Term::start(&[a, "--init", BASH], &env);
+    t.sees("$ ");
+    t.settle(1500);
+    t.type_(&format!("cd '{work}'\r"));
+
+    t.type_("a --add-skill https://github.com/anthropics/skills/tree/main/skills/internal-comms\r");
+    let ok = t.until(120, |t| t.text().contains("Add this skill?"));
+    t.settle(300);
+    r.check("the skill from GitHub is shown before it is added", ok && t.text().contains("SKILL.md"), &t);
+    t.type_("yes\r");
+    let ok = t.sees("Added.");
+    r.check("the skill is added", ok && std::path::Path::new(&at("home/.agents/skills/internal-comms/SKILL.md")).exists(), &t);
+    t.clear();
+
+    t.type_(&format!("a --add-mcp everything npx -y {EVERYTHING}\r"));
+    r.check("an MCP server that npx starts", t.until(180, |t| t.text().contains("Added everything")) && t.sees("everything__echo"), &t);
+    t.clear();
+    let npx = if cfg!(windows) { "npx.cmd" } else { "npx" };
+    let mut web = std::process::Command::new(npx).args(["-y", EVERYTHING, "streamableHttp"]).env("PORT", "18437").env("npm_config_cache", &npm).spawn().unwrap();
+    let end = Instant::now() + Duration::from_secs(60);
+    while TcpStream::connect("127.0.0.1:18437").is_err() && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    t.type_("a --add-mcp local_web http://127.0.0.1:18437/mcp\r");
+    r.check("an MCP server at a local address", t.until(60, |t| t.text().contains("Added local_web")) && t.sees("local_web__echo"), &t);
+    t.clear();
+    t.type_("a --add-mcp deepwiki https://mcp.deepwiki.com/mcp\r");
+    r.check("a public MCP server at an https address", t.until(60, |t| t.text().contains("Added deepwiki")) && t.sees("deepwiki__"), &t);
+    t.clear();
+
+    t.type_("a --agent\r");
+    r.check("too many tools: `a` says so", t.until(60, |t| t.text().contains("a 49 MCP tools are too many") || t.text().contains("\n49 MCP tools are too many")), &t);
+    t.settle(500);
+    t.type_("/exit\r");
+    t.settle(1000);
+    t.clear();
+    let few = saved().replace("[mcp.everything]\n", "[mcp.everything]\ntools = [\"echo\"]\n").replace("[mcp.local_web]\n", "[mcp.local_web]\ntools = [\"get-sum\"]\n");
+    std::fs::write(&file, few).unwrap();
+
+    for (name, task, want) in [
+        ("everything__echo", "Call the tool everything__echo with the message kiwi-4711. Then say what it returned.", "kiwi-4711"),
+        ("local_web__get-sum", "Call the tool local_web__get-sum with a 1234 and b 4321. Then say the sum.", "5555"),
+        ("deepwiki__read_wiki_structure", "Call the tool deepwiki__read_wiki_structure for the repo modelcontextprotocol/servers. Then name one topic.", "RESULT"),
+    ] {
+        t.type_(&format!("a --agent {task}\r"));
+        let asks = t.until(300, |t| t.text().contains("Allow this?")) && t.text().contains(name);
+        t.settle(300);
+        r.check(&format!("{name}: the agent asks first"), asks, &t);
+        t.type_("once\r");
+        // The answer of the agent comes after the tool, and the input line opens again.
+        t.until(8, |t| !t.text().contains("Allow this?"));
+        let start = Instant::now();
+        let ok = t.until(300, |t| {
+            let x = t.text();
+            let after = x.rsplit(name).next().unwrap_or("").to_string();
+            start.elapsed().as_secs() > 5 && (want == "RESULT" && after.trim().len() > 80 || after.contains(want))
+        });
+        t.settle(4000);
+        r.check(&format!("{name}: its result arrives"), ok && !t.text().contains("Allow this?") && !t.text().contains("too many"), &t);
+        println!("{}", t.text().trim());
+        t.type_("/exit\r");
+        t.settle(1500);
+        t.clear();
+    }
+    t.type_("exit\r");
+    let ok = t.closes();
+    r.check("the session ends", ok, &t);
+    // On Windows, `npx.cmd` starts others, and only its whole tree holds the port.
+    if cfg!(windows) {
+        let _ = std::process::Command::new("taskkill.exe").args(["/T", "/F", "/PID", &web.id().to_string()]).output();
+    }
+    let _ = web.kill();
+}
+
+// Traces: ASK-RAW-INPUT, ASK-CLEAN
+// `a` on another computer through SSH: remote <user@computer> <path of `a` there>
+fn remote(host: &str, a: &str, r: &mut Report) {
+    println!("A remote session");
+    let ask = |c: &str| String::from_utf8_lossy(&std::process::Command::new("ssh").args([host, c]).output().unwrap().stdout).trim().to_string();
+    let folder = ask("mktemp -d");
+    ask(&format!("echo \"PS1='$ '\" > {folder}/.bashrc"));
+    let start = format!("env HOME={folder} TMPDIR={folder} A_CONFIG_DIR={folder} {a} --init bash");
+    let mut t = Term::start(&["ssh", "-tt", host, &start], &[]);
+    r.check("the prompt appears", t.until(30, |t| t.text().contains("$ ")), &t);
+    t.settle(1000);
+    t.type_("echo $((40+2)) äöü 漢字\r");
+    r.check("a command and its characters arrive", t.sees("\n42 äöü 漢字"), &t);
+    t.type_("a ");
+    r.check("'a ' opens the input line", t.sees("a>"), &t);
+    t.keys("\x1b");
+    t.settle(500);
+    t.type_("seq 1 20000 | tail -1\r");
+    r.check("Esc closes it", t.sees("\n20000"), &t);
+    t.type_("cat\r");
+    t.settle(500);
+    t.keys("\x1ba");
+    r.check("the hotkey opens its screen over a program", t.until(10, |t| t.screen.screen().alternate_screen()), &t);
+    t.keys("\x1b");
+    t.until(5, |t| !t.screen.screen().alternate_screen());
+    t.keys("\x03");
+    t.settle(500);
+    t.master.resize(PtySize { rows: 30, cols: 91, pixel_width: 0, pixel_height: 0 }).unwrap();
+    t.screen.screen_mut().set_size(30, 91);
+    t.settle(1000);
+    t.type_("stty size\r");
+    r.check("a new window size arrives", t.sees("30 91"), &t);
+    let left = format!("ls -d {folder}/a-session-* 2>/dev/null | wc -l; grep -lzx 'HOME={folder}' /proc/[0-9]*/environ 2>/dev/null | wc -l");
+    let before = ask(&left);
+    // The connection breaks: nobody types `exit`.
+    let _ = t.child.kill();
+    std::thread::sleep(Duration::from_secs(6));
+    let after = ask(&left);
+    r.check(&format!("a broken connection leaves no process and no folder: {before:?}, then {after:?}"), before.starts_with("1\n") && !before.ends_with("\n0") && after == "0\n0", &t);
+    if folder.starts_with("/tmp/tmp.") {
+        ask(&format!("rm -r '{folder}'"));
+    }
+}
+
+// Traces: ASK-RAW-INPUT
+// Ctrl+Z, and a computer that sleeps: a stopped program is the nearest thing that a check can do.
+fn stop(a: &str, r: &mut Report) {
+    println!("Stop and continue");
+    let fake = Fake::start();
+    let d = tempfile::tempdir().unwrap();
+    let (home, temp) = quiet_home(d.path());
+    config(d.path(), &fake.base);
+    let env = [("HOME", home.as_str()), ("A_CONFIG_DIR", d.path().to_str().unwrap()), ("TMPDIR", temp.as_str())];
+    let mut t = Term::start(&[a, "--init", BASH], &env);
+    t.sees("$ ");
+    t.settle(1000);
+    t.type_("sleep 300\r");
+    t.settle(500);
+    t.keys("\x1a");
+    r.check("Ctrl+Z stops a program", t.sees("Stopped"), &t);
+    t.type_("echo $((40+2))\r");
+    r.check("the shell continues", t.sees("\n42"), &t);
+    t.type_("fg\r");
+    t.settle(500);
+    t.keys("\x03");
+    t.settle(500);
+    t.type_("echo $((50+5)) $(jobs | wc -l)\r");
+    r.check("fg brings it back, and Ctrl+C ends it", t.sees("\n55 0"), &t);
+    t.clear();
+    t.type_("a slow one\r");
+    t.settle(700);
+    t.keys("\x1a");
+    t.settle(1500);
+    t.type_("echo $((60+6)) $(stty -a | grep -c ' echo ')\r");
+    r.check("after Ctrl+Z during an answer, the shell is usable", t.sees("\n66 1") && !t.screen.screen().hide_cursor(), &t);
+    t.clear();
+    let pid = t.child.process_id().unwrap().to_string();
+    let signal = |s: &str| std::process::Command::new("kill").args([s, &pid]).status().unwrap();
+    signal("-STOP");
+    t.keys("echo after-$((70+7))\r");
+    std::thread::sleep(Duration::from_secs(20));
+    signal("-CONT");
+    r.check("keys from a time when `a` was stopped arrive later", t.sees("\nafter-77"), &t);
+    t.settle(500);
+    t.type_("a are you there\r");
+    r.check("a question works after that", t.until(10, |_| fake.question() == "are you there"), &t);
+    t.settle(700);
+    t.type_("exit\r");
+    r.check("the session ends", t.closes(), &t);
 }
 
 // Traces: ASK-STARTUP, ASK-INIT
@@ -1030,6 +1458,10 @@ fn full_agent(a: &str, r: &mut Report, bash: bool) {
     t.settle(300);
     t.type_("read it\r");
     r.check("reading does not ask", t.sees("RESULT 1 ") && !t.text().contains("Allow this?"), &t);
+    t.settle(300);
+    t.type_("explain and read\r");
+    let ok = t.until(15, |t| t.text().matches("RESULT 1 ").count() == 2);
+    r.check("the text before a tool call stays on the screen", ok && t.text().contains("I look into the file first.\n"), &t);
     t.settle(300);
 
     t.type_("go\r");

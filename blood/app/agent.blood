@@ -89,7 +89,7 @@ fn built_in_agent(name: str, p: Profile, x: Shell, rules: Rules, servers: Vec<(s
         let notes: Vec<str> = []
         m.take(Mcp.start(servers, home(), t.folder, mut notes, mut s))
         s.end_status()
-        for n in notes { hint("MCP server ${core.plain(n)}") }
+        for n in notes { hint(core.plain(n)) }
         t.mcp = m.tools.clone()
     }
     let done: Result<str, Trouble> = try conversation(name, p, context, task, folder, mut t, mut m, mut s)
@@ -165,7 +165,7 @@ fn turn(name: str, p: Profile, mut messages: Vec<Message>, mut t: Tools, mut m: 
             hint("  The history is too long for this model. Shortening it.")
             continue
         }
-        if out.started { print("\n") }
+        out.end_line()
         let text = out.all.clone()
         if out.stopped {
             messages.push(said("assistant", "${text} [stopped by the user]"))

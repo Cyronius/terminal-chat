@@ -331,8 +331,25 @@ fn native_path(text: str) -> str {
 // The real place of a path, with all links followed. The second value is false when nobody can know it.
 fn real_path(folder: str, text: str) -> (str, bool) needs { std.sys.Fs } {
     let full = std.path.normalize_in(std.path.host_flavor(), join(folder, native_path(text)))
-    let r: Result<str, std.sys.IoError> = try std.sys.Fs.resolve(full)
-    if r is .Ok(real) { (real.clone(), true) } else { (full, false) }
+    if followed(full) is .Some(real) { (real.clone(), true) } else { (full, false) }
+}
+
+// Blood refuses these names on Windows, and programs often get them as text: "HEAD:a.txt" or "Done.".
+fn is_odd(name: str) -> bool { name != "." && name != ".." && (name.contains(":") || name.ends_with(".") || name.ends_with(" ")) }
+
+// Follows the links up to the first odd name. `has_second_name` looks at the files that such a name can open.
+fn followed(full: str) -> Option<str> needs { std.sys.Fs } {
+    let names = [n.clone() for n in full.replace("\\", "/").split("/")]
+    let at: u64 = 1
+    while at < names.len() && !is_odd(names[at]) { at += 1 }
+    if !on_windows() || full.starts_with("\\\\") || at >= names.len() {
+        let r: Result<str, std.sys.IoError> = try std.sys.Fs.resolve(full)
+        return if r is .Ok(real) { .Some(real.clone()) } else { .None }
+    }
+    let rest = [n.clone() for n in names[at..names.len()]]
+    if rest.any({ n => n == ".." }) { return .None }
+    let start: Result<str, std.sys.IoError> = try std.sys.Fs.resolve(if at == 1 { "${names[0]}\\" } else { std.text.join([n.clone() for n in names[0..at]], "\\") })
+    if start is .Ok(real) { .Some(join(real, std.text.join(rest, "\\"))) } else { .None }
 }
 
 fn is_inside(project: str, path: str) -> bool { std.path.is_under_in(std.path.host_flavor(), join(path, "x"), project) }
@@ -367,8 +384,7 @@ fn stays_inside(folder: str, word: str, project: str) -> bool needs { std.sys.Fs
     if !known || !is_inside(project, real) { return false }
     let full = join(folder, native_path(word))
     // A program follows a link before it goes up with `..`, and the text alone does not show this.
-    let r: Result<str, std.sys.IoError> = try std.sys.Fs.resolve(full)
-    let .Ok(walked) = r else { return false }
+    let .Some(walked) = followed(full) else { return false }
     if !is_inside(project, walked) { return false }
     let normal = std.path.normalize_in(std.path.host_flavor(), full)
     if !is_inside(project, normal) { return false }

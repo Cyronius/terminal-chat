@@ -37,7 +37,7 @@ pub struct Job {
     pub only_start: bool = false,
 }
 
-pub struct Printer { priv name: str, priv started: bool = false, priv all: str = "", silent: bool = false, calls: Vec<Call> = [], stopped: bool = false, priv wrap: core.Wrap }
+pub struct Printer { priv name: str, priv started: bool = false, priv all: str = "", silent: bool = false, calls: Vec<Call> = [], stopped: bool = false, priv open: bool = false, priv wrap: core.Wrap }
 
 fn Printer.new(name: str) -> Printer needs { Win, Posix, std.os.Libc, std.sys.Env } {
     Printer { name: name.clone(), wrap: core.Wrap.new(text_width(), name.char_count() + 2) }
@@ -51,14 +51,20 @@ fn Printer.text(mut p: Printer, mut s: Screen, t: str) needs { std.sys.Stdio } {
         p.all.push(t)
         return
     }
+    s.end_status()
     if !p.started {
-        s.end_status()
         print("\x1b[1;36m${p.name}:\x1b[0m ")
         p.started = true
     }
     p.all.push(t)
     // A model must not control the terminal.
     print(p.wrap.push(core.plain(t)))
+    p.open = !t.ends_with("\n")
+}
+
+// The status line replaces the line of the cursor, so the text needs its own line first.
+fn Printer.end_line(mut p: Printer) needs { std.sys.Stdio } {
+    if std.mem.replace(mut p.open, false) { print(p.wrap.push("\n")) }
 }
 
 fn json(s: str) -> str { std.json.encode(s) }
@@ -217,7 +223,10 @@ fn follow(mut s: Screen, mut out: Printer, move job: Job) needs { Win, Posix, st
         let got = news.recv_timeout(TICK)
         match move got {
             .Ok(n) => match n {
-                .Status(t) => s.set_status(t),
+                .Status(t) => {
+                    out.end_line()
+                    s.set_status(t)
+                }
                 .Text(t) => out.text(mut s, t),
                 .Calls(all) => out.calls = all.clone(),
                 .Failed(t) => {
