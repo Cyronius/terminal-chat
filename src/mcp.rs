@@ -151,7 +151,7 @@ impl Mcp {
         for (name, result) in started {
             match result {
                 Ok((link, tools)) => all.add(name, &servers[name].tools, link, tools),
-                Err(e) => notes.push(format!("{name}: {e:#}")),
+                Err(e) => notes.push(format!("MCP server {name}: {e:#}")),
             }
         }
         if all.tools.len() > MAX_TOOLS {

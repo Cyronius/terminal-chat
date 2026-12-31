@@ -87,6 +87,31 @@ Steps 2 to 5 do not wait for step 6. The daily use can start as soon as step 4 i
 - **A key event as text:** in one run, the Rust job showed `;28;13;0;0;1_` in Bash after a separate session ended. The released Enter key arrived at the moment when the inner `a` stopped. Both programs have the same rule, so both now switch the detailed key events off as soon as the inner program ends. The error never came on this PC, in 60 rounds for each program. So the correction has no test that failed before. The public version 0.1.5 still has the old rule.
 - The vim check waited for a fixed time, which was too short on a slow computer. It now waits for the text.
 
+## Results of step 5 (started 2026-12-31)
+
+The commands are modes of `checks/` (`drive <mode>`), so each test can run again.
+
+| Test | Mode | Result |
+|---|---|---|
+| Real MCP servers | `services` | Passed on Windows: `server-everything` 2.5.1 through `npx` and through a local address, and a public server through https. The real model used one tool of each. |
+| A skill from GitHub | `services` | Passed on Windows: `internal-comms` from `anthropics/skills`. |
+| Model and engine download | `download` | Passed on Windows: Ornith 1.5 9B, 5.8 GB, stopped with Ctrl+C and continued, checksum correct. llama.cpp from GitHub, and the model answers. Not done on Linux. |
+| 200 sessions | `many` | Passed on Windows and Linux: no process and no folder stays. |
+| Session of 8 hours | `long` | Runs on Windows and Linux. |
+| Ctrl+Z | `stop` | Passed on Linux. The test also stops `a` for 20 seconds and continues it, but this is not a real sleep of the computer. |
+| Remote session through SSH | `remote` | Passed from Windows to Linux. A broken connection leaves no process and no folder. |
+| Virus scanner of Windows | - | No finds in the installer and in `a.exe`. |
+| Cloud provider with a key, a wrong key and a limit error | - | Open. The user types the key. |
+| Sleep of the computer | - | Open. The user does it. |
+| gufo | `gufo` | Open. |
+
+**Found and corrected in both programs:**
+
+- When a model wrote text and then used a tool, the status line replaced the last line of the text on the screen. The user could not read the end of the sentence. A new agent check failed before the correction. The public 0.1.5 has this error.
+- The note about too many tools began with the words "MCP server".
+
+**Found in our checks:** `closes` did not really wait 8 seconds when a window was already closed, so some sessions seemed to stay open.
+
 ## Step 5: tests that were never done
 
 | Test | What it needs from the user |
