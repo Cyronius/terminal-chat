@@ -338,7 +338,10 @@ struct Report(u32, u32);
 
 impl Report {
     fn check(&mut self, name: &str, ok: bool, t: &Term) {
-        println!("  {} {name}", if ok { "ok  " } else { "FAIL" });
+        // The time since the last check shows a program that is slow but passes.
+        static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+        let took = LAST.lock().unwrap().replace(Instant::now()).map_or(0.0, |l| l.elapsed().as_secs_f32());
+        println!("  {} {name}  ({took:.1} s)", if ok { "ok  " } else { "FAIL" });
         if ok {
             self.0 += 1;
         } else {
@@ -359,6 +362,37 @@ fn main() {
     let which = std::env::args().nth(1).unwrap_or_default();
     if which == "delay" {
         return delays(a);
+    }
+    // Stands still after a resize? Each round is a new PowerShell session, `resize-powershell <rounds>`.
+    if which == "resize-powershell" {
+        let rounds = std::env::args().nth(2).and_then(|n| n.parse().ok()).unwrap_or(10);
+        let mut stuck = 0;
+        for i in 0..rounds {
+            let mut t = Term::start(&[a, "--init", "powershell.exe"], &[]);
+            t.until(60, |t| t.text().contains("> "));
+            t.settle(700);
+            for k in 0..6 {
+                let (rows, cols) = if k % 2 == 0 { (30, 90) } else { (40, 120) };
+                t.master.resize(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 }).unwrap();
+                t.screen.screen_mut().set_size(rows, cols);
+                t.settle([0, 20, 100, 300, 900, 50][(i + k) % 6]);
+                t.type_("\r");
+                t.type_("$Host.UI.RawUI.WindowSize.Width\r");
+                let want = format!("\n{cols}");
+                if !t.until(15, |t| t.text().contains(&want)) {
+                    stuck += 1;
+                    println!("round {i}.{k} stands still:\n{}", t.text());
+                    t.type_("x");
+                    t.settle(1500);
+                    println!("after one more key:\n{}", t.text());
+                    break;
+                }
+                t.clear();
+            }
+            let _ = t.child.kill();
+        }
+        println!("{stuck} of {rounds} sessions stood still");
+        return;
     }
     if which == "resize" {
         for (label, cmd) in [("direct", vec![BASH]), ("recorded", vec![a, "--init", BASH])] {
@@ -396,6 +430,31 @@ fn main() {
     }
     if which == "services" {
         services(a, &std::env::args().nth(2).expect("the folder of `download`"), &mut r);
+        println!("{} passed, {} failed", r.0, r.1);
+        return;
+    }
+    // PowerShell does not load PSReadLine for a screen reader. Here it cannot find it.
+    #[cfg(windows)]
+    if which == "plain-powershell" {
+        let d = tempfile::tempdir().unwrap();
+        let none = d.path().to_string_lossy().into_owned();
+        for (label, cmd) in [("direct", vec!["powershell.exe", "-NoLogo", "-NoProfile"]), ("recorded", vec![a, "--init", "powershell.exe"])] {
+            let mut t = Term::start(&cmd, &[("PSModulePath", &none)]);
+            t.until(60, |t| t.text().contains("> "));
+            let (mut n, end) = (0, Instant::now() + Duration::from_secs(3));
+            while Instant::now() < end {
+                if let Ok(b) = t.rx.recv_timeout(Duration::from_millis(50)) { n += b.len(); t.screen.process(&b); }
+            }
+            for c in "echo 'still here'\r".chars() { t.keys(&c.to_string()); }
+            let ok = t.until(5, |t| t.text().contains("\nstill here"));
+            r.check(&format!("{label}: PowerShell waits for keys without PSReadLine ({n} bytes)"), ok && n < 2000, &t);
+        }
+        println!("{} passed, {} failed", r.0, r.1);
+        return;
+    }
+    #[cfg(windows)]
+    if which == "names" {
+        names_end(a, &mut r);
         println!("{} passed, {} failed", r.0, r.1);
         return;
     }
@@ -857,6 +916,46 @@ fn many(a: &str, count: u32, r: &mut Report) {
     r.check(&format!("all sessions start, and `exit` ends them: {bad} did not"), bad == 0, &t);
     r.check(&format!("no process stays: {left} of {} did", pids.len()), left == 0 && pids.len() as u32 >= count, &t);
     r.check(&format!("no folder stays: {} did", sessions().len()), sessions().is_empty(), &t);
+}
+
+// A PowerShell with many modules needs minutes to list its commands. The list must not run longer than the session.
+#[cfg(windows)]
+fn names_end(a: &str, r: &mut Report) {
+    let d = tempfile::tempdir().unwrap();
+    let at = |n: &str| d.path().join(n).to_string_lossy().into_owned();
+    for i in 0..2500 {
+        let m = d.path().join("modules").join(format!("Slow{i}"));
+        std::fs::create_dir_all(&m).unwrap();
+        std::fs::write(m.join(format!("Slow{i}.psm1")), format!("function Get-Slow{i} {{ {i} }}")).unwrap();
+    }
+    // Without the normal folders, PowerShell has no PSReadLine.
+    let modules = format!("{};{}", std::env::var("PSModulePath").unwrap_or_default(), at("modules"));
+    let cache = at("cache");
+    let children = |parent: u32| -> Vec<u32> {
+        let ask = format!("Get-CimInstance Win32_Process -Filter 'ParentProcessId={parent}' | Where-Object CommandLine -match EncodedCommand | ForEach-Object ProcessId");
+        let out = std::process::Command::new("powershell.exe").args(["-NoProfile", "-Command", &ask]).output().unwrap();
+        String::from_utf8_lossy(&out.stdout).lines().filter_map(|l| l.trim().parse().ok()).collect()
+    };
+    for way in ["exit", "a closed window"] {
+        let mut t = Term::start(&[a, "--init", "powershell.exe"], &[("PSModulePath", &modules), ("PSModuleAnalysisCachePath", &cache)]);
+        let pid = t.child.process_id().unwrap();
+        t.until(60, |t| t.text().contains("> "));
+        let before = children(pid);
+        r.check(&format!("{way}: the list of commands runs during the session"), before.len() == 1, &t);
+        if way == "exit" {
+            t.type_("exit\r");
+            t.closes();
+        } else {
+            drop(t);
+            t = Term::start(&["cmd.exe", "/c", "exit"], &[]);
+        }
+        std::thread::sleep(Duration::from_secs(2));
+        let left = children(pid);
+        r.check(&format!("{way}: the list of commands ends too"), left.is_empty(), &t);
+        for p in left {
+            let _ = std::process::Command::new("taskkill").args(["/f", "/pid", &p.to_string()]).output();
+        }
+    }
 }
 
 // Opens the wizard and goes to the list of models to download.

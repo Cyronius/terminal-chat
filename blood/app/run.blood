@@ -5,7 +5,7 @@ struct Done { code: u8, out: str, err: str }
 
 // None when the program cannot start or needs more time than this. 0 seconds is no limit.
 fn program(c: std.sys.Command, input: str, seconds: u64, mut s: Screen) -> Option<Done> needs { Win, Posix, std.os.Libc, std.sys.Process, std.sys.Stdio, std.sys.Signals, std.sys.FsSys } {
-    let options = std.sys.SpawnOptions { stdin: if input.is_empty() { .Null } else { .Pipe }, stdout: .Capture, stderr: .Capture, own_group: false, reset_sigpipe: true }
+    let options = std.sys.SpawnOptions { stdin: if input.is_empty() { .Null } else { .Pipe }, stdout: .Capture, stderr: .Capture, own_group: on_windows(), reset_sigpipe: true }
     let child = std.sys.spawn_io(c, options) catch { std.sys.IoError { .. } => return .None }
     let watcher: Option<std.sys.SignalWatcher> = try { .Some(std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term, std.sys.Signal.Hup])?) } catch { std.sys.IoError { .. } => .None }
     if !input.is_empty() {

@@ -82,7 +82,8 @@ function global:prompt {
   $global:__a_e + "D;$code" + [char]7 + (& $global:__a_prompt) + $global:__a_e + 'B' + [char]7
 }
 function global:PSConsoleHostReadLine {
-  $line = & $global:__a_read
+  # PowerShell has no PSReadLine for a screen reader.
+  $line = if ($global:__a_read) { & $global:__a_read } else { $Host.UI.ReadLine() }
   if ("$line" -match '^\s*a(\s|$)') { [IO.File]::WriteAllLines("$env:A_SESSION/own", [string[]](Get-ChildItem Alias:, Function:).Name) }
   [Console]::Write($global:__a_e + 'C;' + [uri]::EscapeDataString("$line") + [char]7)
   $line

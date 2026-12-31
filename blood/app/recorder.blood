@@ -724,7 +724,7 @@ fn second(mut r: Recorder, mut threads: Vec<std.sys.Thread<()>>, events: std.syn
     env.push("A_SESSION=${r.dir}")
     env.push("A_ANIMATE=${r.screen.cols()}")
     c.env = .Some(env)
-    let options = std.sys.SpawnOptions { stdin: .Null, own_group: false, ..std.sys.SpawnOptions.piped() }
+    let options = std.sys.SpawnOptions { stdin: .Null, own_group: on_windows(), ..std.sys.SpawnOptions.piped() }
     let made: Result<std.sys.IoChild, std.sys.IoError> = try std.sys.spawn_io(c, options)
     match move made {
         .Ok(child) => {

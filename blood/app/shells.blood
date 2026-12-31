@@ -72,7 +72,8 @@ function global:prompt {
   $global:__a_e + "D;$code" + [char]7 + (& $global:__a_prompt) + $global:__a_e + 'B' + [char]7
 }
 function global:PSConsoleHostReadLine {
-  $line = & $global:__a_read
+  # PowerShell has no PSReadLine for a screen reader.
+  $line = if ($global:__a_read) { & $global:__a_read } else { $Host.UI.ReadLine() }
   if ("$line" -match '^\s*a(\s|$)') { [IO.File]::WriteAllLines("$env:A_SESSION/own", [string[]](Get-ChildItem Alias:, Function:).Name) }
   [Console]::Write($global:__a_e + 'C;' + [uri]::EscapeDataString("$line") + [char]7)
   $line
@@ -133,10 +134,19 @@ fn shell_path(session: Option<str>) -> str needs { Win, Posix, std.sys.Fs, std.s
 
 // PowerShell needs a second for this list, so the recorder makes it when the session starts.
 fn list_powershell(shell: str, file: str) needs { std.sys.Fs, std.sys.Process } {
-    let done = std.sys.Process.run_status(in_shell(shell, "(Get-Command -CommandType Alias,Function,Cmdlet).Name")) catch { std.sys.IoError { .. } => return }
-    if done.stdout.is_empty() { return }
+    // With many modules this needs minutes. In a group, Windows ends it together with this program.
+    let options = std.sys.SpawnOptions { stdin: .Null, stderr: .Null, own_group: on_windows(), ..std.sys.SpawnOptions.piped() }
+    let child = std.sys.spawn_io(in_shell(shell, "(Get-Command -CommandType Alias,Function,Cmdlet).Name"), options) catch { std.sys.IoError { .. } => return }
+    let out = std.bytes.Bytes.new()
+    let open = true
+    while open {
+        let got: Result<u64, std.sys.IoError> = try child.read_stdout_within(mut out, 1_000_000_000)
+        open = match got { .Ok(n) => n > 0, .Err(e) => e.kind is .TimedOut }
+    }
+    let _ = try std.sys.IoChild.close(move child)
+    if out.view_of().is_empty() { return }
     let new = "${file}.new"
-    put(new, done.stdout)
+    put(new, lossy(out.view_of()))
     let _ = try std.sys.Fs.rename(new, file)
 }
 

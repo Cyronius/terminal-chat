@@ -110,6 +110,11 @@ The commands are modes of `checks/` (`drive <mode>`), so each test can run again
 - When a model wrote text and then used a tool, the status line replaced the last line of the text on the screen. The user could not read the end of the sentence. A new agent check failed before the correction. The public 0.1.5 has this error.
 - The note about too many tools began with the words "MCP server".
 
+**Found by the GitHub build of `main`, before the release (2026-12-31):**
+
+- The Blood program started the list of all PowerShell commands in its own hidden window. The list continued after the window of `a` closed. On GitHub, one list needs 72 to 150 seconds, and many of them at the same time slowed the PowerShell checks down (107 to 171 seconds, Rust 71 to 75). In one run, a session stood still for more than 15 seconds. The list, downloads and help programs now end together with `a`. New check: `names`. Our earlier test of 200 sessions used only Bash, so it did not show this.
+- In both programs: without PSReadLine, PowerShell printed its prompt without end. PowerShell does not load PSReadLine for a screen reader. New check: `plain-powershell`.
+
 **Found in our checks:** `closes` did not really wait 8 seconds when a window was already closed, so some sessions seemed to stay open.
 
 ## Step 5: tests that were never done

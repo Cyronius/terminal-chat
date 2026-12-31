@@ -121,7 +121,7 @@ jobs:
       - name: End-to-end checks
         run: |
           cargo build --locked --manifest-path checks/Cargo.toml
-          A_EXE=$(cygpath -m "$PWD/a.exe") bash packaging/checks.sh startup wizard wizard2 powershell bash suggest-powershell suggest-bash agent-powershell agent-bash
+          A_EXE=$(cygpath -m "$PWD/a.exe") bash packaging/checks.sh startup wizard wizard2 powershell bash suggest-powershell suggest-bash agent-powershell agent-bash names plain-powershell
       - name: Installer
         run: |
           python packaging/blood/licenses.py THIRD-PARTY-LICENSES.txt "$RUNNER_TEMP/blood" blood/syntax/c/download

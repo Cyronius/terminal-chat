@@ -135,7 +135,7 @@ fn receive(from: Remote, part: str, mut s: Screen) -> Result<str, Failed> needs 
     let c = std.sys.command(which("curl") ?? "curl")
     c.args = ["-q", "-sSL", "--fail", "-A", "a-cli", "--connect-timeout", "30", "--speed-limit", "1", "--speed-time", "30", "-C", "-", "-o", part.clone(), "--url", from.url.clone()]
     if have == from.size { c.args = ["--version"] }
-    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Capture, own_group: false, reset_sigpipe: true }
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Capture, own_group: on_windows(), reset_sigpipe: true }
     let child = std.sys.spawn_io(c, options) catch { e => return .Err(.Stopped("cannot start curl: ${e}")) }
     let watcher: Option<std.sys.SignalWatcher> = try { .Some(std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term, std.sys.Signal.Hup])?) } catch { std.sys.IoError { .. } => .None }
     let hash = std.crypto.Sha256.new()
