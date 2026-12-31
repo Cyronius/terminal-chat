@@ -561,8 +561,10 @@ fn main() {
         t.clear();
         let vim = if cfg!(unix) { "$(command -v vim nvim | head -1) -u NONE\r" } else if bash { "vim -u NONE\r" } else { "& 'C:\\Program Files\\Git\\usr\\bin\\vim.exe' -u NONE\r" };
         t.type_(vim);
+        t.until(10, |t| t.text().contains("\n~"));
         t.settle(1500);
         t.type_("ia test of vim");
+        t.until(5, |t| t.text().starts_with("a test of vim"));
         t.settle(300);
         let ok = t.text().starts_with("a test of vim") && !t.text().contains("a>");
         r.check("vim draws and gets 'a ' as text", ok, &t);
