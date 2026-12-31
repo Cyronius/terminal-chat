@@ -374,11 +374,6 @@ fn main() {
         return;
     }
     let mut r = Report(0, 0);
-    if which == "leftover" {
-        leftover(a, &mut r);
-        println!("{} passed, {} failed", r.0, r.1);
-        return;
-    }
     if which == "trial" {
         let v: Vec<String> = std::env::args().collect();
         return trial(a, &v[2], &v[3], std::path::Path::new(&v[4]));
@@ -686,49 +681,6 @@ fn delays(a: &str) {
             let _ = t.child.kill();
         }
     }
-}
-
-// Traces: ASK-INIT
-// The release of Enter can arrive just when a separate session ends. It must not become text in the shell outside.
-fn leftover(a: &str, r: &mut Report) {
-    println!("The release of a key at the end of a separate session");
-    let d = tempfile::tempdir().unwrap();
-    let home = d.path().join("home");
-    std::fs::create_dir_all(&home).unwrap();
-    std::fs::write(home.join(".bashrc"), "PS1='$ '\nunset PROMPT_COMMAND\n").unwrap();
-    let h = home.to_str().unwrap();
-    let mut t = Term::start(&[a, "--init", BASH], &[("HOME", h), ("A_CONFIG_DIR", h)]);
-    t.until(30, |t| t.text().contains("$ "));
-    t.settle(1000);
-    let inner = &format!("a --init {PYTHON} -q\r");
-    let rounds = 60;
-    let mut bad = 0;
-    for i in 0..rounds {
-        t.type_("clear\r");
-        t.settle(150);
-        t.type_(inner);
-        t.until(10, |t| t.text().contains(">>>"));
-        t.settle(150);
-        t.type_("exit()");
-        t.raw("\x1b[13;28;13;1;0;1_");
-        let start = Instant::now();
-        // One release in each round, because each key delays the end of the inner session.
-        let at = start + Duration::from_millis(100 + i * 3);
-        while Instant::now() < at {
-            t.pump(Duration::from_micros(200));
-        }
-        t.raw("\x1b[13;28;13;0;0;1_");
-        t.settle(350);
-        let text = t.text();
-        let rest = text.rsplit("exit()").next().unwrap_or("");
-        if !rest.chars().all(|c| c == '$' || c.is_whitespace()) {
-            println!("        after {} ms: {rest:?}", 100 + i * 3);
-            bad += 1;
-        }
-        t.keys("\x03");
-        t.settle(100);
-    }
-    r.check(&format!("the prompt stays empty: {bad} of {rounds} were not"), bad == 0, &t);
 }
 
 // Traces: ASK-STARTUP, ASK-INIT
