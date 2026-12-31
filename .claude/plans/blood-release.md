@@ -1,6 +1,6 @@
 # Release `a` from the Blood program
 
-**Status:** steps 1 and 2 are complete (2026-12-31). Steps 3 and 4 are in work. Steps 5 to 8 are open.
+**Status:** steps 1 to 4 are complete (2026-12-31). Steps 5 to 8 are open.
 **Date:** 2026-12-30
 **Parent plan:** `ask-terminal-assistant.md`. This plan takes over step 6 of `archive/blood-port.md`.
 **Spec impact:** changes `ASK-RELEASE`. Adds `ASK-RELEASE-CPU` and `ASK-RELEASE-RETURN`. All other requirements stay the same, and the Blood program must meet them.
@@ -78,6 +78,14 @@ Steps 2 to 5 do not wait for step 6. The daily use can start as soon as step 4 i
 - **Found: the path of the build folder.** The checks inside the tree-sitter code put it into the program. `blood/syntax/include/assert.h` keeps these checks without the path.
 - Terminal checks on Windows with the new program: 174 of 174.
 - Key delay on Windows, Rust and Blood, two rounds: at most 0.3 ms difference in the median (Git Bash 16.9 and 17.2 ms, PowerShell 16.0 and 16.0 ms). Linux Bash, Rust and Blood: 0.6 to 0.7 ms and 0.5 to 0.8 ms. Gate 3 passes.
+
+## Results of steps 3 and 4 (2026-12-31)
+
+- GitHub builds both programs in the same run. The jobs `blood-windows` and `blood-arch` build the test installers with the version `0.2.0-beta.1`. A tag still releases only the Rust program (`release-*`). Step 7 changes that.
+- Both Blood jobs run the unit tests, the terminal checks, and the installer tests: install, update while `a` runs, uninstall, update from 0.1.5, and return to 0.1.5. `packaging/blood/return.sh` compares the models, the permissions and the MCP servers before and after. No installed file has a path of the build computer.
+- **An old processor:** the Linux program passes `--version` and the group `suggest-bash` in an emulated processor from 2008 (Nehalem).
+- **A key event as text:** in one run, the Rust job showed `;28;13;0;0;1_` in Bash after a separate session ended. The released Enter key arrived at the moment when the inner `a` stopped. Both programs have the same rule, so both now switch the detailed key events off as soon as the inner program ends. The error never came on this PC, in 60 rounds for each program. So the correction has no test that failed before. The public version 0.1.5 still has the old rule.
+- The vim check waited for a fixed time, which was too short on a slow computer. It now waits for the text.
 
 ## Step 5: tests that were never done
 
