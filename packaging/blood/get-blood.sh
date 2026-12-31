@@ -13,4 +13,5 @@ mkdir -p "$1"
 cd "$1"
 [ -f "$file" ] || curl -fsSLO --retry 3 "https://github.com/anomalyco/blood/releases/download/v$version/$file"
 echo "$sum  $file" | sha256sum -c -
-if [ "$OS" = Windows_NT ]; then unzip -q "$file"; else tar -xzf "$file"; fi
+# Git Bash has no unzip, and its own tar cannot read a zip file.
+if [ "$OS" = Windows_NT ]; then "$SYSTEMROOT/System32/tar.exe" -xf "$file"; else tar -xzf "$file"; fi

@@ -39,6 +39,8 @@ prepare() {
   cp "$_blood" compiler
   cp "${_parsers[@]/%/.crate}" "terminal-chat-$_version/blood/syntax/c/download"
   cd "terminal-chat-$_version"
+  # Blood refuses a cache inside a Git folder, and this package can be built in one.
+  git init -q
   bash packaging/blood/get-blood.sh "$srcdir/compiler"
   bash blood/syntax/get.sh
   cd blood
