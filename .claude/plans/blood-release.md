@@ -97,7 +97,7 @@ The commands are modes of `checks/` (`drive <mode>`), so each test can run again
 | A skill from GitHub | `services` | Passed on Windows: `internal-comms` from `anthropics/skills`. |
 | Model and engine download | `download` | Passed on Windows: Ornith 1.5 9B, 5.8 GB, stopped with Ctrl+C and continued, checksum correct. llama.cpp from GitHub, and the model answers. Not done on Linux. |
 | 200 sessions | `many` | Passed on Windows and Linux: no process and no folder stays. |
-| Session of 8 hours | `long` | Runs on Windows and Linux. |
+| Long session | `long` | Passed on Windows and Linux after 3 hours and 25 minutes. The plan was 8 hours, but the user decided on 2026-12-31 that 2 hours are enough. No output was lost, and all questions arrived. Memory: 11 to 15 MB on Windows, and 20 to 23 MB on Linux after the first 5 minutes, without steady growth. Threads, handles and key delay did not grow. |
 | Ctrl+Z | `stop` | Passed on Linux. The test also stops `a` for 20 seconds and continues it, but this is not a real sleep of the computer. |
 | Remote session through SSH | `remote` | Passed from Windows to Linux. A broken connection leaves no process and no folder. |
 | Virus scanner of Windows | - | No finds in the installer and in `a.exe`. |
