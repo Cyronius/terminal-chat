@@ -6,7 +6,7 @@ places, names = sys.argv[1:], []
 if "--" in places:
     at = places.index("--")
     places, names = places[:at], places[at + 1:]
-private = re.compile(rb"[A-Za-z]:[\\/]+(?:Users|a)[\\/]+[\w.-]+|/(?:home|__w|build|tmp/tmp)[./][\w./-]+" + b"".join(b"|" + re.escape(n.encode()) for n in names), re.I)
+private = re.compile(rb"[A-Za-z]:[\\/]+(?:Users|a|code)[\\/]+[\w.-]+|/(?:home|__w|build|tmp/tmp)[./][\w./-]+" + b"".join(b"|" + re.escape(n.encode()) for n in names), re.I)
 bad = 0
 for place in map(pathlib.Path, places):
     for f in sorted(place.rglob("*")) if place.is_dir() else [place]:
