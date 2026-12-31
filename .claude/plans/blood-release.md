@@ -1,6 +1,6 @@
 # Release `a` from the Blood program
 
-**Status:** steps 1 to 4 are complete. Step 5 is complete except for the tests that need the user: a cloud provider with a key, sleep, and gufo. On 2026-12-31 the user decided to release 0.2.0 without the two weeks of step 6. Step 8 is open.
+**Status:** 0.2.0 is public since 2026-12-31 (step 7). The user decided not to wait for the two weeks of step 6. Open: the tests of step 5 that need the user (a cloud provider with a key, sleep, gufo), and step 8 (remove the Rust source), which needs a yes from the user.
 **Date:** 2026-12-30
 **Parent plan:** `ask-terminal-assistant.md`. This plan takes over step 6 of `archive/blood-port.md`.
 **Spec impact:** changes `ASK-RELEASE`. Adds `ASK-RELEASE-CPU` and `ASK-RELEASE-RETURN`. All other requirements stay the same, and the Blood program must meet them.
