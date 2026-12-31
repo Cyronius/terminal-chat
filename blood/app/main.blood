@@ -102,7 +102,7 @@ fn go(args: Vec<str>, p: Place) -> u8 needs { Win, Posix, pty.PtySys, std.os.Lib
     }
     match request {
         .Help => std.sys.Stdio.write_out(HELP)?,
-        .Version => std.sys.Stdio.write_out("a 0.1.4\n")?,
+        .Version => std.sys.Stdio.write_out("a 0.1.5\n")?,
         .Here(folder) => {
             if !enter_folder(folder) { return say_error("cannot open ${folder}") }
             return start([], .None, p)?

@@ -312,7 +312,7 @@ fn Link.greet(mut l: Link) -> Vec<std.json.Value> needs { std.sys.Process } fail
     tools
 }
 
-const CLIENT: str = "{\"name\":\"a\",\"version\":\"0.1.4\"}"
+const CLIENT: str = "{\"name\":\"a\",\"version\":\"0.1.5\"}"
 
 // The message of one request, with its number.
 fn Link.message(mut l: Link, method: str, params: str) -> str {

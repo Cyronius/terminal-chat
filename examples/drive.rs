@@ -1157,7 +1157,7 @@ fn suggestions(a: &str, r: &mut Report, bash: bool) {
     let ask = |t: &mut Term| {
         t.clear();
         t.type_("a suggest\r");
-        let ok = t.sees("[Edit]");
+        let ok = t.sees("[Tab]");
         t.settle(400);
         ok
     };
@@ -1169,59 +1169,51 @@ fn suggestions(a: &str, r: &mut Report, bash: bool) {
     let result = |t: &Term| t.text().lines().filter(|l| *l == "it-was sug gested" || *l == "it-was" || *l == "sug gested").count();
 
     let ok = ask(&mut t);
-    let ok = ok && t.text().lines().any(|l| l.contains("echo it-was \"sug gested\"  [Run] [Edit] Tab"));
+    let ok = ok && t.text().lines().any(|l| l.contains("echo it-was \"sug gested\"  [Tab]"));
     r.check("the command waits at the prompt", ok && result(&t) == 0, &t);
     t.keys("\t");
     t.settle(500);
-    let ok = !t.text().contains("[Run]") && t.text().lines().last().is_some_and(|l| l.ends_with("echo it-was \"sug gested\""));
+    let ok = !t.text().contains("[Tab]") && t.text().lines().last().is_some_and(|l| l.ends_with("echo it-was \"sug gested\""));
     r.check("Tab puts it on the prompt and does not run it", ok && result(&t) == 0, &t);
     t.type_("\r");
     let ok = t.until(8, |t| result(t) > 0);
     r.check("Enter then runs it", ok, &t);
     t.settle(300);
-    r.check("it is offered only once", !t.text().contains("[Edit]"), &t);
+    r.check("it is offered only once", !t.text().contains("[Tab]"), &t);
 
     t.type_(if bash { "alias my-own='echo'\r" } else { "function my-own { $args }\r" });
     t.settle(400);
     t.clear();
     t.type_("a own command\r");
-    let ok = t.sees("my-own 5  [Run]") && !t.text().contains("tries again");
+    let ok = t.sees("my-own 5  [Tab]") && !t.text().contains("tries again");
     r.check("a command of this session is known", ok, &t);
     t.clear();
     t.type_("a correct it\r");
-    let ok = t.sees("[Edit]") && t.text().contains("no-such-program") && t.text().contains("tries again") && t.text().contains("git log --oneline -3  [Run]");
+    let ok = t.sees("[Tab]") && t.text().contains("no-such-program") && t.text().contains("tries again") && t.text().contains("git log --oneline -3  [Tab]");
     r.check("a wrong command gets a second try", ok, &t);
     t.clear();
     t.type_("a wrong again\r");
     let ok = t.sees("This is also wrong");
     t.settle(500);
-    r.check("two wrong commands are not offered", ok && !t.text().contains("[Edit]"), &t);
+    r.check("two wrong commands are not offered", ok && !t.text().contains("[Tab]"), &t);
 
     ask(&mut t);
     t.type_("echo typed\r");
     t.until(8, |t| t.text().lines().any(|l| l == "typed"));
-    let ok = !t.text().contains("[Edit]") && t.text().lines().any(|l| l == "typed") && result(&t) == 0;
+    let ok = !t.text().contains("[Tab]") && t.text().lines().any(|l| l == "typed") && result(&t) == 0;
     r.check("typing removes it", ok, &t);
 
     ask(&mut t);
-    let (x, y) = place(&t, "[Edit]");
+    let (x, y) = place(&t, "[Tab]");
+    t.raw(&format!("\x1b[<0;2;{y}M\x1b[<0;2;{y}m"));
+    t.settle(300);
+    r.check("a click elsewhere does nothing", t.text().contains("[Tab]") && result(&t) == 0, &t);
     t.raw(&format!("\x1b[<0;{x};{y}M\x1b[<0;{x};{y}m"));
     t.settle(500);
     let ok = t.text().lines().last().is_some_and(|l| l.ends_with("echo it-was \"sug gested\""));
-    r.check("a click on Edit does the same as Tab", ok && result(&t) == 0, &t);
+    r.check("a click on [Tab] does the same as the key", ok && result(&t) == 0, &t);
     t.keys("\x03");
     t.settle(400);
-
-    ask(&mut t);
-    let (x, y) = place(&t, "[Run]");
-    t.raw(&format!("\x1b[<0;2;{y}M\x1b[<0;2;{y}m"));
-    t.settle(300);
-    r.check("a click elsewhere does nothing", t.text().contains("[Run]") && result(&t) == 0, &t);
-    t.raw(&format!("\x1b[<0;{x};{y}M\x1b[<0;{x};{y}m"));
-    t.settle(700);
-    let last = t.text().lines().last().unwrap_or("").trim_end().to_string();
-    let clean = last.ends_with('$') || last.ends_with('>');
-    r.check("a click on Run runs it, and leaves a clean prompt", result(&t) > 0 && clean, &t);
 
     t.type_(if bash { "echo dir=$A_SESSION\r" } else { "echo \"dir=$env:A_SESSION\"\r" });
     t.settle(500);

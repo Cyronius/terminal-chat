@@ -22,7 +22,7 @@ enum Mode { Pass, Line, Panel }
 
 // The suggested command, dim, after the prompt. The shell does not know about it.
 @derive(Copy)
-struct Ghost { row: u64, width: u64, run: Option<Span>, edit: Span }
+struct Ghost { row: u64, width: u64, button: Span }
 
 @derive(Copy, Eq, Show)
 struct Span { from: u64, to: u64 }
@@ -177,14 +177,10 @@ fn Recorder.draw_ghost(mut r: Recorder) {
     while c.col + free < r.screen.cols() && r.screen.grapheme_at(c.row, c.col + free).trim().is_empty() { free += 1 }
     let room = if c.col + free == r.screen.cols() { free } else if free == 0 { 0 } else { free - 1 }
     let .Some(d) = ghost(command, room) else { return }
-    let edit = shift(d.edit, c.col)
-    let run: Option<Span> = match d.run { .Some(s) => .Some(shift(s, c.col)), .None => .None }
-    r.ghost = .Some(Ghost { row: c.row, width: d.edit.to + 1, run, edit })
+    r.ghost = .Some(Ghost { row: c.row, width: d.button.to + 1, button: Span { from: d.button.from + c.col, to: d.button.to + c.col } })
     // Reports clicks only while the suggestion is visible.
     r.show("\x1b7${d.text}\x1b8\x1b[?1000h\x1b[?1006h")
 }
-
-fn shift(s: Span, by: u64) -> Span { Span { from: s.from + by, to: s.to + by } }
 
 fn Recorder.hide_ghost(mut r: Recorder) {
     if std.mem.replace(mut r.ghost, .None) is .Some(g) { r.show("\x1b[?1000l\x1b[?1006l\x1b[${g.width}X") }
@@ -196,15 +192,12 @@ fn Recorder.ghost_key(mut r: Recorder, key: core.Key) -> bool {
         // A late mouse event must not become text in the shell.
         return key is .Mouse(_) && r.screen.modes().mouse_tracking is .None
     }
-    let end = ""
     match key {
         .Ignore | .Reply => return false,
         .Tab => {}
         .Mouse(at) => {
             let .Some(p) = at else { return true }
-            let run = if g.run is .Some(s) { s.has(p.col) } else { false }
-            if p.row != g.row || !g.edit.has(p.col) && !run { return true }
-            if run { end = "\r" }
+            if p.row != g.row || !g.button.has(p.col) { return true }
         }
         _ => {
             r.hide_ghost()
@@ -214,8 +207,8 @@ fn Recorder.ghost_key(mut r: Recorder, key: core.Key) -> bool {
     }
     r.hide_ghost()
     let command = std.mem.replace(mut r.offer, .None) ?? ""
-    r.to_shell.push_str("${command}${end}")
-    r.typed = if end.is_empty() { .Some(command) } else { .None }
+    r.to_shell.push_str(command)
+    r.typed = .Some(command)
     true
 }
 
@@ -452,23 +445,19 @@ fn tab(text: str, names: Vec<str>) -> (str, Vec<str>) {
     ("${text[0..start]}${whole}", fits)
 }
 
-// The text to draw, and the places of [Run] and [Edit] in it.
-struct Drawn { text: str, run: Option<Span>, edit: Span }
+// The text to draw, and the place of [Tab] in it.
+struct Drawn { text: str, button: Span }
 
 fn ghost(command: str, room: u64) -> Option<Drawn> {
-    // Two spaces, "[Run]", a space, "[Edit] Tab" and a space.
-    if room < 19 + 10 { return .None }
-    let space = room - 19
+    // Two spaces, "[Tab]" and a space.
+    if room < 8 + 10 { return .None }
+    let space = room - 8
     let ascii = ""
     for c in command.chars() { if c < 128 { ascii.push_scalar(c) } }
-    // Without the complete command on the screen, a click must not run it.
     let whole = ascii.len() == command.len() && command.len() <= space
     let shown = if whole { command.clone() } else { "${ascii[0..std.num.min(ascii.len(), space - 3)]}..." }
     let at = shown.len() + 2
-    let run: Option<Span> = if whole { .Some(Span { from: at, to: at + 5 }) } else { .None }
-    let button = if whole { "\x1b[36m[Run]\x1b[0m " } else { "" }
-    let from = if whole { at + 6 } else { at }
-    .Some(Drawn { text: "\x1b[2m${shown}\x1b[0m  ${button}\x1b[36m[Edit] Tab\x1b[0m ", run, edit: Span { from, to: from + 10 } })
+    .Some(Drawn { text: "\x1b[2m${shown}\x1b[0m  \x1b[36m[Tab]\x1b[0m ", button: Span { from: at, to: at + 5 } })
 }
 
 fn full_text(t: vt.Terminal) -> str {

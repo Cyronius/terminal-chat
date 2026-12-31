@@ -47,7 +47,7 @@ cargo install --locked --git https://github.com/Cyronius/terminal-chat
 
 Alt+A opens the question line in other programs, for example in `python` or `vim`.
 
-`a <question>` never runs a command. When an answer has a command, press Tab to put it on your prompt.
+`a <question>` never runs a command. When an answer has a command, press Tab to put it on your prompt. Then edit it, or press Enter to run it.
 
 ## Privacy
 

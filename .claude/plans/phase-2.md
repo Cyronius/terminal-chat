@@ -83,13 +83,13 @@
 - Tool descriptions and results are data. They cannot change the rules.
 - Only a limited number of tools goes to the model. Small models fail when they see too many.
 
-### ASK-SUGGEST (changed): Run or edit a suggested command
+### ASK-SUGGEST (changed): Use a suggested command
 **Applies to:** terminal-chat
 **Verification:** test
 
-- When an answer contains one command, a small line shows `Run` and `Edit`.
+- When an answer contains one command, the prompt shows it dim, with `[Tab]` after it.
 - **Keys:** on an empty prompt, Tab puts the command there. Enter then runs it, or you edit it first.
-- **Mouse:** a click on `Edit` does the same as Tab. A click on `Run` puts the command there and runs it.
+- **Mouse:** a click on `[Tab]` does the same as the key. Nothing runs a suggested command directly (changed on 2026-12-30, before that there was a `Run` button).
 - The mouse is active only while that line shows. The line closes when you type anything else. Shift and drag still selects text.
 - The model sends the command separately from the text. With llama.cpp, a grammar makes sure that it is valid for the current shell. With other engines, the parser of ASK-PERM-PARSE checks it.
 

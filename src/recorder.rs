@@ -38,8 +38,7 @@ enum Mode {
 struct Ghost {
     row: u16,
     width: u16,
-    run: Option<std::ops::Range<u16>>,
-    edit: std::ops::Range<u16>,
+    button: std::ops::Range<u16>,
 }
 
 struct Recorder {
@@ -159,9 +158,8 @@ impl Recorder {
         let right = screen.contents_between(row, col, row, cols);
         let free = right.chars().take_while(|c| *c == ' ').count() as u16;
         let room = if right.trim().is_empty() { cols.saturating_sub(col) } else { free.saturating_sub(1) };
-        let Some((text, run, edit)) = ghost(command, room) else { return };
-        let at = |r: std::ops::Range<u16>| r.start + col..r.end + col;
-        self.ghost = Some(Ghost { row, width: edit.end + 1, run: run.map(at), edit: at(edit) });
+        let Some((text, button)) = ghost(command, room) else { return };
+        self.ghost = Some(Ghost { row, width: button.end + 1, button: button.start + col..button.end + col });
         // Reports clicks only while the suggestion is visible.
         self.show(format!("\x1b7{text}\x1b8\x1b[?1000h\x1b[?1006h").as_bytes());
     }
@@ -179,22 +177,21 @@ impl Recorder {
             let wanted = self.screen.screen().mouse_protocol_mode() != vt100::MouseProtocolMode::None;
             return matches!(key, Key::Mouse(_)) && !wanted;
         };
-        let end = match key {
+        match key {
             Key::Ignore | Key::Reply => return false,
-            Key::Tab => "",
-            Key::Mouse(Some((x, y))) if *y == g.row && g.edit.contains(x) => "",
-            Key::Mouse(Some((x, y))) if *y == g.row && g.run.as_ref().is_some_and(|r| r.contains(x)) => "\r",
+            Key::Tab => {}
+            Key::Mouse(Some((x, y))) if *y == g.row && g.button.contains(x) => {}
             Key::Mouse(_) => return true,
             _ => {
                 self.hide_ghost();
                 self.offer = None;
                 return false;
             }
-        };
+        }
         self.hide_ghost();
         let command = self.offer.take().unwrap_or_default();
-        self.typed = if end.is_empty() { Some(command.clone()) } else { None };
-        self.send(format!("{command}{end}").as_bytes());
+        self.send(command.as_bytes());
+        self.typed = Some(command);
         true
     }
 
@@ -429,28 +426,14 @@ fn profile_names() -> Vec<String> {
     names
 }
 
-// The text to draw, and the places of [Run] and [Edit] in it.
-type Drawn = (String, Option<std::ops::Range<u16>>, std::ops::Range<u16>);
-
-fn ghost(command: &str, room: u16) -> Option<Drawn> {
-    let (run, edit) = ("[Run]", "[Edit] Tab");
-    let extra = 2 + run.len() + 1 + edit.len() + 1;
-    let long = command.chars().count();
-    let space = (room as usize).checked_sub(extra).filter(|s| *s >= 10)?;
-    // Without the complete command on the screen, a click must not run it.
-    let whole = long <= space && command.is_ascii();
+// The text to draw, and the place of [Tab] in it.
+fn ghost(command: &str, room: u16) -> Option<(String, std::ops::Range<u16>)> {
+    let button = "[Tab]";
+    let space = (room as usize).checked_sub(2 + button.len() + 1).filter(|s| *s >= 10)?;
+    let whole = command.len() <= space && command.is_ascii();
     let shown: String = if whole { command.into() } else { command.chars().filter(char::is_ascii).take(space - 3).collect::<String>() + "..." };
-    let mut at = shown.len() as u16 + 2;
-    let mut text = format!("\x1b[2m{shown}\x1b[0m  ");
-    let mut button = |label: &str, color: &str| {
-        let place = at..at + label.len() as u16;
-        text += &format!("\x1b[{color}m{label}\x1b[0m ");
-        at = place.end + 1;
-        place
-    };
-    let run = whole.then(|| button(run, "36"));
-    let edit = button(edit, "36");
-    Some((text, run, edit))
+    let at = shown.len() as u16 + 2;
+    Some((format!("\x1b[2m{shown}\x1b[0m  \x1b[36m{button}\x1b[0m "), at..at + button.len() as u16))
 }
 
 fn full_text(p: &mut vt100::Parser) -> String {
@@ -686,12 +669,12 @@ mod tests {
 
     // Traces: ASK-SUGGEST
     #[test]
-    fn run_shows_only_with_the_complete_command() {
-        let (text, run, edit) = ghost("git status", 60).unwrap();
-        assert!(text.contains("git status") && (run, edit) == (Some(12..17), 18..28));
-        let (text, run, edit) = ghost(&"x".repeat(80), 60).unwrap();
-        assert!(text.contains("...") && run.is_none() && edit.end < 60);
-        assert!(ghost("echo \u{202e}x", 60).unwrap().1.is_none());
-        assert!(ghost("ls", 20).is_none());
+    fn a_suggestion_fits_the_line_and_shows_its_key() {
+        let (text, button) = ghost("git status", 60).unwrap();
+        assert!(text.contains("git status") && text.contains("[Tab]") && button == (12..17));
+        let (text, button) = ghost(&"x".repeat(80), 60).unwrap();
+        assert!(text.contains("...") && button.end < 60);
+        assert!(ghost("echo \u{202e}x", 60).unwrap().0.contains("..."));
+        assert!(ghost("ls", 17).is_none() && ghost("ls", 18).is_some());
     }
 }
