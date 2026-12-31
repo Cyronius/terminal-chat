@@ -1,6 +1,6 @@
 # Release `a` from the Blood program
 
-**Status:** step 1 is complete (2026-12-30). Steps 2 to 8 are open.
+**Status:** steps 1 and 2 are complete (2026-12-31). Steps 3 and 4 are in work. Steps 5 to 8 are open.
 **Date:** 2026-12-30
 **Parent plan:** `ask-terminal-assistant.md`. This plan takes over step 6 of `archive/blood-port.md`.
 **Spec impact:** changes `ASK-RELEASE`. Adds `ASK-RELEASE-CPU` and `ASK-RELEASE-RETURN`. All other requirements stay the same, and the Blood program must meet them.
@@ -69,6 +69,15 @@ Steps 2 to 5 do not wait for step 6. The daily use can start as soon as step 4 i
 - Terminal checks, Windows: `bash` 36, `powershell` 36, `suggest-bash` 11, `suggest-powershell` 11, `wizard` 11, `wizard2` 9, `startup` 14, `agent-bash` 23, `agent-powershell` 23. Linux: `bash` 36, `zsh` 36, `suggest-bash` 11, `wizard` 12, `wizard2` 9, `startup` 13, `agent-bash` 23. None failed.
 - Permissions against Rust on Windows: the 29,620 old decisions are the same. Of 2,492 new decisions about unusual names, 570 differ, and Blood is stricter in all of them.
 - The browser demo stays on 0.0.25. Blood rewrote its browser files, and the web page does not use the demo.
+
+## Results of step 2 (2026-12-31)
+
+- A clean copy without `src/` and without the cargo files of the root builds, passes 96 of 96 unit tests, and passes a group of terminal checks.
+- `checks/` has the terminal checks. They test the program in `A_EXE`. `packaging/blood/get-blood.sh` and `blood/syntax/get.sh` download fixed versions with a fixed SHA-256.
+- **Found: `VCRUNTIME140.dll`.** The Windows program needed this file, and a new Windows does not have it. The checks could not show that, because developer computers have the file. `libvcruntime` in `app/package.blood` puts this part into the program. The GitHub build now stops if the program needs the file again. A small C program with the same libraries handles errors as before, also in a second thread.
+- **Found: the path of the build folder.** The checks inside the tree-sitter code put it into the program. `blood/syntax/include/assert.h` keeps these checks without the path.
+- Terminal checks on Windows with the new program: 174 of 174.
+- Key delay on Windows, Rust and Blood, two rounds: at most 0.3 ms difference in the median (Git Bash 16.9 and 17.2 ms, PowerShell 16.0 and 16.0 ms). Linux Bash, Rust and Blood: 0.6 to 0.7 ms and 0.5 to 0.8 ms. Gate 3 passes.
 
 ## Step 5: tests that were never done
 
