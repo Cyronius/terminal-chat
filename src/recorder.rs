@@ -484,15 +484,19 @@ fn remove_old(temp: &std::path::Path) {
     }
 }
 
+// The inner Windows console asked for detailed keys and focus events, and the shell outside cannot read them.
+fn normal_keys() {
+    if cfg!(windows) {
+        console::write(b"\x1b[?9001l\x1b[?1004l");
+    }
+}
+
 pub fn run(program: &[String], question: Option<String>) -> Result<()> {
     std::thread::spawn(|| remove_old(&std::env::temp_dir()));
     let dir = private_folder(&std::env::temp_dir().join(format!("{FOLDER}{}", std::process::id())))?;
     console::delete_on_close(&dir);
     let result = run_in(program, question, &dir);
-    if cfg!(windows) {
-        // The inner Windows console asked for detailed keys and focus events, and the shell outside cannot read them.
-        console::write(b"\x1b[?9001l\x1b[?1004l");
-    }
+    normal_keys();
     let _ = std::fs::remove_dir_all(&dir);
     result
 }
@@ -607,7 +611,11 @@ fn run_in(program: &[String], question: Option<String>, dir: &std::path::Path) -
                     rec.show(&b);
                 }
             }
-            Ok(Event::Exit) => exiting = true,
+            Ok(Event::Exit) => {
+                // Now, so that the wait below still reads a key that was released late.
+                normal_keys();
+                exiting = true;
+            }
             Ok(Event::Closed) => return Ok(()),
             Err(RecvTimeoutError::Timeout) if esc => rec.input(decoder.take_esc()),
             Err(RecvTimeoutError::Timeout) if rec.draw_at.is_some() => rec.draw_ghost(),

@@ -613,8 +613,7 @@ fn run(program: Vec<str>, move question: Option<str>, p: Place) -> bool needs { 
         if kind is .Other { r.start_capture(std.text.join(program, " ")) }
         watch(mut r, mut hidden, mut threads, events, signals, size)
         raw_off(raw)
-        // The inner Windows console asked for detailed keys and focus events, and the shell outside cannot read them.
-        if on_windows() { show(b"\x1b[?9001l\x1b[?1004l") }
+        normal_keys()
     }
     open_end.release()
     hidden.close()
@@ -629,6 +628,11 @@ fn run(program: Vec<str>, move question: Option<str>, p: Place) -> bool needs { 
 
 fn program_name(program: Vec<str>, p: Place) -> str needs { Win, Posix, std.sys.Fs, std.sys.Env, std.sys.Process } {
     if program.is_empty() { shell_path(p.session) } else { program[0].clone() }
+}
+
+// The inner Windows console asked for detailed keys and focus events, and the shell outside cannot read them.
+fn normal_keys() needs { Win, std.sys.Stdio } {
+    if on_windows() { show(b"\x1b[?9001l\x1b[?1004l") }
 }
 
 fn read_output(move x: (Ends, std.sync.Sink<Event>)) needs { Win, std.os.Libc } {
@@ -688,7 +692,11 @@ fn watch(mut r: Recorder, mut h: Hidden, mut threads: Vec<std.sys.Thread<()>>, e
                 .Out(b) => r.output(marks.push(b)),
                 .In(b) => { ask = r.input(keys.push(b)) }
                 .Panel { bytes, answer } => r.panel(bytes, answer),
-                .Exit => { exiting = true }
+                .Exit => {
+                    // Now, so that the wait below still reads a key that was released late.
+                    normal_keys()
+                    exiting = true
+                }
                 .Closed => return,
             },
             .Err(.Closed) => return,
