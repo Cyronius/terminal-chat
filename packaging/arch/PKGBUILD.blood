@@ -1,7 +1,7 @@
 # Maintainer: Cyronius <https://github.com/Cyronius>
 # The package of the Blood program. Build: makepkg -p PKGBUILD.blood
 pkgname=a-terminal
-_version=0.2.0-beta.1
+_version=0.2.0
 pkgver=${_version//-/}
 pkgrel=1
 pkgdesc="An AI assistant inside your normal terminal"

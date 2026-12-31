@@ -1,6 +1,6 @@
 # Release `a` from the Blood program
 
-**Status:** steps 1 to 4 are complete (2026-12-31). Steps 5 to 8 are open.
+**Status:** steps 1 to 4 are complete. Step 5 is complete except for the tests that need the user: a cloud provider with a key, sleep, and gufo. On 2026-12-31 the user decided to release 0.2.0 without the two weeks of step 6. Step 8 is open.
 **Date:** 2026-12-30
 **Parent plan:** `ask-terminal-assistant.md`. This plan takes over step 6 of `archive/blood-port.md`.
 **Spec impact:** changes `ASK-RELEASE`. Adds `ASK-RELEASE-CPU` and `ASK-RELEASE-RETURN`. All other requirements stay the same, and the Blood program must meet them.
@@ -131,7 +131,7 @@ The commands are modes of `checks/` (`drive <mode>`), so each test can run again
 1. All checks of steps 1 to 5 pass, and no known error loses text, a session or a file.
 2. No difference to Rust in the permission decisions, except where Blood is stricter.
 3. The delay for one key is at most 2 ms longer than in Rust, on both systems.
-4. The two weeks of step 6 are complete.
+4. ~~The two weeks of step 6 are complete.~~ The user decided on 2026-12-31 not to wait.
 5. The user says yes.
 
 If a gate fails because of an error in Blood itself, Rust stays the release. We then report the error to the Blood project, if the user agrees.

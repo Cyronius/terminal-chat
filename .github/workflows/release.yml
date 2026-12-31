@@ -13,10 +13,6 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
-      - name: The tag must be the version
-        if: github.ref_type == 'tag'
-        shell: bash
-        run: test "$GITHUB_REF_NAME" = "v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
       - name: Unit tests
         shell: bash
         run: |
@@ -39,7 +35,7 @@ jobs:
         run: powershell -NoProfile -ExecutionPolicy Bypass -File packaging/windows/check.ps1
       - uses: actions/upload-artifact@v7
         with:
-          name: release-windows
+          name: rust-windows
           path: packaging/windows/a-setup-*.exe
           if-no-files-found: error
 
@@ -80,11 +76,11 @@ jobs:
           test ! -e /usr/bin/a
       - uses: actions/upload-artifact@v7
         with:
-          name: release-arch
+          name: rust-arch
           path: packaging/arch/a-terminal-*.pkg.tar.zst
           if-no-files-found: error
 
-  # The Blood program will replace the Rust program. Until then, its installers are only for tests.
+  # A release has the Blood program. The Rust jobs stay for a short time, as the way back.
   blood-windows:
     runs-on: windows-2025
     timeout-minutes: 60
@@ -96,6 +92,9 @@ jobs:
         shell: bash
     steps:
       - uses: actions/checkout@v7
+      - name: The tag must be the version
+        if: github.ref_type == 'tag'
+        run: test "$GITHUB_REF_NAME" = "v$(sed -n 's/^    version: "\(.*\)"/\1/p' blood/app/package.blood)"
       - uses: actions/cache@v6
         with:
           path: |
@@ -138,7 +137,7 @@ jobs:
           bash packaging/blood/return.sh "$(cygpath -u "$old")" "$PWD"/packaging/windows/a-setup-*.exe
       - uses: actions/upload-artifact@v7
         with:
-          name: blood-windows
+          name: release-windows
           path: packaging/windows/a-setup-*.exe
           if-no-files-found: error
 
@@ -212,13 +211,13 @@ jobs:
           test ! -e /usr/bin/a
       - uses: actions/upload-artifact@v7
         with:
-          name: blood-arch
+          name: release-arch
           path: packaging/arch/a-terminal-*.pkg.tar.zst
           if-no-files-found: error
 
   release:
     if: github.ref_type == 'tag'
-    needs: [windows, arch]
+    needs: [windows, arch, blood-windows, blood-arch]
     runs-on: ubuntu-latest
     permissions:
       contents: write

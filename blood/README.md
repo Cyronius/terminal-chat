@@ -1,6 +1,6 @@
 # `a` in Blood
 
-The port of `a` from Rust to [Blood](https://blood-lang.org/) 0.0.28. It does everything that the Rust program does, on Windows and Linux. The released program is still the Rust one in `../src`.
+The port of `a` from Rust to [Blood](https://blood-lang.org/) 0.0.28. It does everything that the Rust program does, on Windows and Linux. It is the released program since 0.2.0. The Rust program 0.1.5 in `../src` stays for a short time, as the way back.
 
 | Folder | What it is |
 |---|---|

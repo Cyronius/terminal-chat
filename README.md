@@ -28,11 +28,7 @@ sudo pacman -U a-terminal-<version>-1-x86_64.pkg.tar.zst
 
 `SHA256SUMS` on the release page has the checksum of each file.
 
-**From source** (needs Rust and a C compiler):
-
-```bash
-cargo install --locked --git https://github.com/Cyronius/terminal-chat
-```
+**From source:** `a` is written in [Blood](https://blood-lang.org/). [blood/README.md](blood/README.md) has the commands. They get the compiler, about 150 MB, and need Clang and lld.
 
 ## Use
 
