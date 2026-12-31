@@ -1,4 +1,4 @@
-// Turns a session from site/record.py into the screens of the GIF, 2026-12-28. screens < session.json > screens.json
+// Turns a session from site/record.py into the screens of the GIF, 2026-12-28. Use: screens < session.json > screens.json
 use serde_json::{json, Value};
 
 fn color(c: vt100::Color) -> Value {

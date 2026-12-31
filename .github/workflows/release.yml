@@ -1,7 +1,7 @@
 name: build
 on:
   push:
-    branches: [main]
+    branches: [main, blood-release]
     tags: ["v*"]
   workflow_dispatch:
 permissions:
@@ -25,8 +25,9 @@ jobs:
       - name: End-to-end checks
         shell: bash
         run: |
-          cargo build --locked --bins --examples
-          bash packaging/checks.sh startup wizard wizard2 powershell bash suggest-powershell suggest-bash agent-powershell agent-bash
+          cargo build --locked
+          cargo build --locked --manifest-path checks/Cargo.toml
+          A_EXE=$(cygpath -m "$PWD/target/debug/a.exe") bash packaging/checks.sh startup wizard wizard2 powershell bash suggest-powershell suggest-bash agent-powershell agent-bash
       - name: Installer
         shell: bash
         run: |
@@ -38,7 +39,7 @@ jobs:
         run: powershell -NoProfile -ExecutionPolicy Bypass -File packaging/windows/check.ps1
       - uses: actions/upload-artifact@v7
         with:
-          name: windows
+          name: release-windows
           path: packaging/windows/a-setup-*.exe
           if-no-files-found: error
 
@@ -59,8 +60,9 @@ jobs:
           chown -R builder .
           runuser -u builder -- env SHELL=/bin/bash bash -ec '
             cargo test --locked
-            cargo build --locked --bins --examples
-            bash packaging/checks.sh startup wizard wizard2 bash zsh suggest-bash agent-bash'
+            cargo build --locked
+            cargo build --locked --manifest-path checks/Cargo.toml
+            A_EXE=$PWD/target/debug/a bash packaging/checks.sh startup wizard wizard2 bash zsh suggest-bash agent-bash'
       - name: Package
         run: |
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
@@ -78,7 +80,139 @@ jobs:
           test ! -e /usr/bin/a
       - uses: actions/upload-artifact@v7
         with:
-          name: arch
+          name: release-arch
+          path: packaging/arch/a-terminal-*.pkg.tar.zst
+          if-no-files-found: error
+
+  # The Blood program will replace the Rust program. Until then, its installers are only for tests.
+  blood-windows:
+    runs-on: windows-2025
+    timeout-minutes: 60
+    env:
+      BLOOD_TOOLCHAIN_AUTO: 0
+      BLOOD_CPU: -fno-vectorize
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ${{ runner.temp }}/blood/blood-*.zip
+            ${{ runner.temp }}/blood-cache
+          key: blood-windows-${{ hashFiles('packaging/blood/get-blood.sh', 'blood/package.lock') }}
+      - name: Blood
+        run: |
+          temp=$(cygpath -m "$RUNNER_TEMP")
+          bash packaging/blood/get-blood.sh "$temp/blood"
+          echo "$RUNNER_TEMP\\blood\\bin" >> "$GITHUB_PATH"
+          echo "BLOOD_CACHE_DIR=$temp/blood-cache" >> "$GITHUB_ENV"
+          bash blood/syntax/get.sh
+          clang --version
+      - name: Unit tests
+        run: cd blood && blood test app core syntax faux
+      - name: Program
+        run: |
+          (cd blood && blood build app.main --release -o ../a.exe)
+          test "$(./a.exe --version)" = "a $(sed -n 's/^    version: "\(.*\)"/\1/p' blood/app/package.blood)"
+          # A new Windows does not have this file.
+          if grep -qai vcruntime140 a.exe; then exit 1; fi
+      - name: End-to-end checks
+        run: |
+          cargo build --locked --manifest-path checks/Cargo.toml
+          A_EXE=$(cygpath -m "$PWD/a.exe") bash packaging/checks.sh startup wizard wizard2 powershell bash suggest-powershell suggest-bash agent-powershell agent-bash
+      - name: Installer
+        run: |
+          python packaging/blood/licenses.py THIRD-PARTY-LICENSES.txt "$RUNNER_TEMP/blood" blood/syntax/c/download
+          version=$(./a.exe --version)
+          MSYS2_ARG_CONV_EXCL='*' "/c/Program Files (x86)/Inno Setup 6/ISCC.exe" "/DVersion=${version#a }" "/DExe=$(cygpath -w "$PWD/a.exe")" packaging/windows/a.iss
+      - name: Install, update and uninstall
+        shell: powershell
+        run: packaging/windows/check.ps1
+      - name: Update from the Rust release, and return to it
+        run: |
+          old="$RUNNER_TEMP/a-setup-0.1.5.exe"
+          curl -fsSL --retry 3 -o "$old" https://github.com/Cyronius/terminal-chat/releases/download/v0.1.5/a-setup-0.1.5.exe
+          echo "21b116f72d11c01028dcfae91d5a5f133bfe7e38608ac490cb5ce71214a41a77  $(cygpath -u "$old")" | sha256sum -c -
+          bash packaging/blood/return.sh "$(cygpath -u "$old")" "$PWD"/packaging/windows/a-setup-*.exe
+      - uses: actions/upload-artifact@v7
+        with:
+          name: blood-windows
+          path: packaging/windows/a-setup-*.exe
+          if-no-files-found: error
+
+  blood-arch:
+    runs-on: ubuntu-latest
+    container: archlinux:base-devel
+    timeout-minutes: 60
+    env:
+      BLOOD_TOOLCHAIN_AUTO: 0
+      BLOOD_CPU: -fno-vectorize
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Tools
+        run: |
+          # The container has no man pages, and `a` reads them.
+          sed -i '/^NoExtract/d' /etc/pacman.conf
+          pacman -Syu --noconfirm git rust clang lld qemu-user python vim zsh which procps-ng namcap man-db coreutils findutils grep sed gawk tar zstd curl
+          useradd -m builder
+      - uses: actions/checkout@v7
+      - uses: actions/cache@v6
+        with:
+          path: |
+            /home/builder/blood/blood-*.tar.gz
+            /home/builder/blood-cache
+          key: blood-arch-${{ hashFiles('packaging/blood/get-blood.sh', 'blood/package.lock') }}
+      - name: Blood
+        run: |
+          chown -R builder . /home/builder
+          runuser -u builder -- env HOME=/home/builder bash -ec '
+            bash packaging/blood/get-blood.sh ~/blood
+            bash blood/syntax/get.sh
+            clang --version'
+          echo BLOOD_CACHE_DIR=/home/builder/blood-cache >> "$GITHUB_ENV"
+      - name: Unit tests
+        run: cd blood && runuser -u builder -- env HOME=/home/builder SHELL=/bin/bash /home/builder/blood/blood test app core syntax faux
+      - name: End-to-end checks
+        run: |
+          runuser -u builder -- env HOME=/home/builder SHELL=/bin/bash bash -ec '
+            (cd blood && ~/blood/blood build app.main --release -o ../a)
+            test "$(./a --version)" = "a $(sed -n "s/^    version: \"\(.*\)\"/\1/p" blood/app/package.blood)"
+            cargo build --locked --manifest-path checks/Cargo.toml
+            A_EXE=$PWD/a bash packaging/checks.sh startup wizard wizard2 bash zsh suggest-bash agent-bash'
+      - name: A processor from 2008
+        run: |
+          mkdir old
+          printf '#!/bin/sh\nexec qemu-x86_64 -cpu Nehalem %s "$@"\n' "$PWD/a" > old/a
+          chmod +x old/a
+          chown -R builder old
+          runuser -u builder -- env HOME=/home/builder SHELL=/bin/bash bash -ec '
+            old/a --version
+            A_EXE=$PWD/old/a bash packaging/checks.sh suggest-bash'
+      - name: Package
+        run: |
+          version=$(./a --version)
+          version=${version#a }
+          grep -qx "_version=$version" packaging/arch/PKGBUILD.blood
+          runuser -u builder -- env HOME=/home/builder bash -ec "
+            git archive --prefix=terminal-chat-$version/ -o packaging/arch/terminal-chat-$version.tar.gz HEAD
+            cp ~/blood/blood-*.tar.gz blood/syntax/c/download/*.crate packaging/arch
+            cd packaging/arch
+            makepkg --noconfirm -p PKGBUILD.blood
+            namcap a-terminal-*.pkg.tar.zst"
+      - name: Install, update from the Rust release, and return to it
+        run: |
+          old=/tmp/a-terminal-0.1.5-1-x86_64.pkg.tar.zst
+          curl -fsSL --retry 3 -o "$old" https://github.com/Cyronius/terminal-chat/releases/download/v0.1.5/a-terminal-0.1.5-1-x86_64.pkg.tar.zst
+          echo "ca10b4b092b53a561c00a3ea1fae4a65582aed6627b07b23ea1f822aaaf343a9  $old" | sha256sum -c -
+          bash packaging/blood/return.sh "$old" "$(ls "$PWD"/packaging/arch/a-terminal-*.pkg.tar.zst)"
+          test ! -e /usr/bin/a
+      - uses: actions/upload-artifact@v7
+        with:
+          name: blood-arch
           path: packaging/arch/a-terminal-*.pkg.tar.zst
           if-no-files-found: error
 
@@ -92,6 +226,7 @@ jobs:
       - uses: actions/download-artifact@v8
         with:
           path: files
+          pattern: release-*
           merge-multiple: true
       - name: Draft release
         env:

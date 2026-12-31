@@ -1,4 +1,4 @@
-/// The syntax tree of a Bash or PowerShell command. `get.sh` copies the C sources of the parsers into `c`.
+/// The syntax tree of a Bash or PowerShell command. `get.sh` downloads the C sources of the parsers into `c`.
 Package {
     name: "syntax"
     caps: []

@@ -13,13 +13,16 @@ The port of `a` from Rust to [Blood](https://blood-lang.org/) 0.0.28. It does ev
 | `site` | The web page. `build.sh` writes it to `site/dist`. |
 | `tools` | Records the answers, writes them as Blood code, and checks them |
 
-Build and test the program. `get.sh` copies the C code of the parsers from the folder of cargo, so run `cargo fetch` first:
+Build and test the program. `get-blood.sh` and `get.sh` download fixed versions and check them:
 
 ```bash
-bash syntax/get.sh
+bash ../packaging/blood/get-blood.sh ~/blood            # the compiler, about 150 MB. It also needs Clang and lld.
+bash syntax/get.sh                                      # the C code of the parsers
 export BLOOD_CPU=-fno-vectorize
 blood build app.main --release -o ../target/blood/a     # a.exe on Windows
-blood test app core syntax
+blood test app core syntax faux
+cargo build --manifest-path ../checks/Cargo.toml        # the terminal checks are in Rust
+cd .. && A_EXE=$PWD/target/blood/a bash packaging/checks.sh bash suggest-bash agent-bash
 ```
 
 `BLOOD_CPU=-fno-vectorize` does two things. The program also runs on processors without AVX2. And it avoids an error in Clang 23.1.0 to 23.1.6, which can make wrong code for loops.

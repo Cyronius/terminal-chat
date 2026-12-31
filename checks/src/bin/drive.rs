@@ -342,8 +342,8 @@ impl Report {
 }
 
 fn main() {
-    let exe = std::env::current_exe().unwrap().parent().unwrap().with_file_name(if cfg!(windows) { "a.exe" } else { "a" });
-    let a = exe.to_str().unwrap();
+    let exe = std::env::var("A_EXE").expect("A_EXE must be the full path of the program");
+    let a = exe.as_str();
     // The calling shell can pass on a flag that makes programs ignore Ctrl+C.
     #[cfg(windows)]
     unsafe { windows_sys::Win32::System::Console::SetConsoleCtrlHandler(None, 0) };

@@ -1,0 +1,61 @@
+# Maintainer: Cyronius <https://github.com/Cyronius>
+# The package of the Blood program. Build: makepkg -p PKGBUILD.blood
+pkgname=a-terminal
+_version=0.2.0-beta.1
+pkgver=${_version//-/}
+pkgrel=1
+pkgdesc="An AI assistant inside your normal terminal"
+arch=(x86_64)
+url="https://github.com/Cyronius/terminal-chat"
+license=('MIT OR Apache-2.0')
+depends=(glibc)
+makedepends=(clang git lld python)
+# The AUR package `a` is a text editor with the same command name.
+conflicts=(a)
+install=a-terminal.install
+# Blood sets its own flags, and Clang does not know those of makepkg.
+options=(!buildflags !lto !debug)
+_blood=blood-0.0.28-linux-x86_64.tar.gz
+_parsers=(tree-sitter-0.26.13 tree-sitter-bash-0.25.1 tree-sitter-powershell-0.26.6)
+source=("terminal-chat-$_version.tar.gz::$url/archive/refs/tags/v$_version.tar.gz"
+        "https://github.com/anomalyco/blood/releases/download/v0.0.28/$_blood"
+        "https://static.crates.io/crates/tree-sitter/tree-sitter-0.26.13.crate"
+        "https://static.crates.io/crates/tree-sitter-bash/tree-sitter-bash-0.25.1.crate"
+        "https://static.crates.io/crates/tree-sitter-powershell/tree-sitter-powershell-0.26.6.crate")
+noextract=("$_blood" "${_parsers[@]/%/.crate}")
+sha256sums=(SKIP
+            6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b
+            17ebdd3a5a7e28a1890b876fdbd0c3c0fe0a6336cffaa104f11b9f720c9daa29
+            9e5ec769279cc91b561d3df0d8a5deb26b0ad40d183127f409494d6d8fc53062
+            fa49d15e5b291030a548447445e0547992eff1438e7cd9133bfec99a9ba962a9)
+
+_env() {
+  export BLOOD_CACHE_DIR="$srcdir/cache" BLOOD_TOOLCHAIN_AUTO=0 BLOOD_CPU=-fno-vectorize
+}
+
+prepare() {
+  _env
+  mkdir -p compiler "terminal-chat-$_version/blood/syntax/c/download"
+  cp "$_blood" compiler
+  cp "${_parsers[@]/%/.crate}" "terminal-chat-$_version/blood/syntax/c/download"
+  cd "terminal-chat-$_version"
+  bash packaging/blood/get-blood.sh "$srcdir/compiler"
+  bash blood/syntax/get.sh
+  cd blood
+  "$srcdir/compiler/blood" pkg fetch
+}
+
+build() {
+  _env
+  cd "terminal-chat-$_version/blood"
+  "$srcdir/compiler/blood" build app.main --release --offline -o ../a
+  cd ..
+  python packaging/blood/licenses.py THIRD-PARTY-LICENSES.txt "$srcdir/compiler" blood/syntax/c/download
+}
+
+package() {
+  cd "terminal-chat-$_version"
+  install -Dm755 a -t "$pkgdir/usr/bin"
+  install -Dm644 LICENSE-MIT LICENSE-APACHE THIRD-PARTY-LICENSES.txt -t "$pkgdir/usr/share/licenses/$pkgname"
+  install -Dm644 README.md -t "$pkgdir/usr/share/doc/$pkgname"
+}
