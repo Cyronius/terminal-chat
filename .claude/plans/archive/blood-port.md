@@ -1,6 +1,6 @@
 # Port `a` to Blood
 
-**Status:** steps 1 to 5 are complete (2026-12-30). Step 6 is a decision of the user.
+**Status:** complete (2026-12-30). The user decided on step 6: Blood replaces Rust after more checks. See `../blood-release.md`.
 **Date:** 2026-12-30
 **Parent plan:** `ask-terminal-assistant.md`
 **Spec impact:** none. The Blood program must meet the same requirements as the Rust program.
@@ -15,7 +15,7 @@ Branch `blood`: `blood/core` has the timeline, the size limit, `clear` and the s
 
 ## Test results of 2026-12-30, Windows, Blood 0.0.25
 
-The sources are in `blood-port-test/`.
+The sources are in `../blood-port-test/`.
 
 | Question | Result |
 |---|---|

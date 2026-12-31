@@ -66,18 +66,18 @@ test "only commands that read the project are free" {
         for c in [
             "ls", "ls -la src", "cat a.txt | head -5", "grep -rn 'foo\\|bar' . 2>/dev/null", "find . -name '*.rs' -type f", "find . -maxdepth 2 | sort | uniq -c", "wc -l *.py", "git status",
             "git log --oneline -5", "git diff HEAD~2 -- src/a.rs", "git show HEAD:a.txt", "git branch -a", "cd sub && ls", "sed -n '1,20p' a.txt", "rg -n foo src", "echo \"/etc is a folder\"", "ls 2>&1", "sort -t, -k2 -n a",
-            "cat < a.txt", "python --version", "pwd; ls",
+            "cat < a.txt", "python --version", "pwd; ls", "git show HEAD:src/a.rs", "grep -n 'Done.' a.txt",
         ] { if !is_free(c, .Bash, root) { wrong.push("bash asks: ${c}") } }
         for c in [
             "ls", "Get-ChildItem -Recurse -Filter *.rs", "cat a.txt | select -First 5", "Get-Content 'a b.txt' -Tail 3", "sls foo *.txt", "git status 2>$$null", "git status 2>&1", "gci src,sub", "git log --oneline -5", "cd sub; ls",
-            "ls | where Length -gt 5 | sort Name", "Get-Content -Path:a.txt",
+            "ls | where Length -gt 5 | sort Name", "Get-Content -Path:a.txt", "git show HEAD:src/a.rs", "sls 'Done.' a.txt",
         ] { if !is_free(c, .PowerShell, root) { wrong.push("powershell asks: ${c}") } }
         for c in [
             "cat ~/.ssh/id_rsa", "cat ../x", "cat /etc/passwd", "cat sub/../../x", "cat {/etc/passwd,x}", "cat .*/x", "cat .?/x", "cat \"$$HOME/x\"", "cat $$x", "cat < ../x", "cat < ~/x", "cd ..", "cd", "cd -", "cd sub && cat ../../x", "cd sub && cat ../a", "grep --file=../x a", "grep -f../x a",
             "find . -delete", "find . -exec rm {} \\;", "find . -fprint x", "find -L .", "find ..", "ls > a.txt", "ls >> a.txt", "ls &> a", "ls >& a", "ls | tee a", "sort -o a b", "sort -no a b", "sort --out=a b", "sort --compress-prog=x b", "uniq a b", "rg --pre x y", "rg -z a", "grep -R a .",
             "git diff --output=a", "git diff --outp=a", "git log --ext-diff", "git grep -Ovi x", "git branch new", "git tag v1", "git -C sub status", "git push", "git fetch", "git stash", "git status --help", "cd sub && git status", "git diff --no-index ../a b", "git remote update",
             "sed -i s/a/b/ a", "sed -n 'w x' a", "sed -n '1p' -i a", "awk 1 a", "curl x", "./ls", "PATH=. ls", "ls &", "ls; rm x", "env", "echo $$(rm x)", "python a.py", "tail -f/etc/x", "rm a", "alias ls=rm; ls", "ls() { rm x; }; ls", "\\../ls",
-            "ls -L sub", "diff -r sub x", "cat **/x",
+            "ls -L sub", "diff -r sub x", "cat **/x", "cat x:y/../../z",
         ] { if is_free(c, .Bash, root) { wrong.push("bash is free: ${c}") } }
         for c in [
             "cat ..\\x", "cat a,..\\x", "cat a,..\\..\\x", "gc C:\\Windows\\win.ini", "gc Env:PATH", "ls HKLM:\\", "gc FileSystem::C:\\x", "gc ~\\x", "gc -Path:..\\x", "gc \"$$home\\x\"", "gc .\"./x\"", "ls | % { rm $$_ }", "ls | where { rm x }", "ls > a", "ls a>b", "ls>a", "ls 2>a", "ls a 2>b", "ls a>>b", "ls a*>b",
