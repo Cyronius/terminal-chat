@@ -55,7 +55,7 @@ cls / clear             forget
 
 ## Version 1 requirements
 
-All requirements apply to: `terminal-chat`.
+All requirements apply to: `type-a`.
 
 ### ASK-CONTEXT: One timeline
 **Verification:** manual

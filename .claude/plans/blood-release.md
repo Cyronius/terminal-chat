@@ -20,7 +20,7 @@ The public installers for Windows and Arch Linux contain the Blood program, as v
 ## Requirements
 
 ### ASK-RELEASE (changed): Build on a tag
-**Applies to:** terminal-chat
+**Applies to:** type-a
 **Verification:** manual
 
 - The build stops if the tag is not the version in `blood/app/package.blood`. `a --version`, the MCP client and `PKGBUILD` show the same version.
@@ -30,14 +30,14 @@ The public installers for Windows and Arch Linux contain the Blood program, as v
 - The rest does not change: both installers, `SHA256SUMS`, and a draft that only the user makes public.
 
 ### ASK-RELEASE-CPU: Runs on each 64-bit Intel or AMD processor
-**Applies to:** terminal-chat
+**Applies to:** type-a
 **Verification:** test
 
 - The released program starts on a processor without AVX2.
 - The Linux build runs `a --version` and one recorded session in an emulator of a processor from 2008 (`qemu-x86_64 -cpu Nehalem`). Windows uses the same build setting.
 
 ### ASK-RELEASE-RETURN: The way back to 0.1.x
-**Applies to:** terminal-chat
+**Applies to:** type-a
 **Verification:** manual
 
 - After the use of 0.2.0, the user can install 0.1.5 again. The models, the permissions, the skills and the MCP servers still work.

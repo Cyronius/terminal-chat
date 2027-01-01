@@ -64,7 +64,7 @@ jobs:
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
           grep -qx "pkgver=$version" packaging/arch/PKGBUILD
           runuser -u builder -- bash -ec "
-            git archive --prefix=terminal-chat-$version/ -o packaging/arch/terminal-chat-$version.tar.gz HEAD
+            git archive --prefix=type-a-$version/ -o packaging/arch/type-a-$version.tar.gz HEAD
             cd packaging/arch
             makepkg --noconfirm
             namcap a-terminal-*.pkg.tar.zst"
@@ -133,7 +133,7 @@ jobs:
       - name: Update from the Rust release, and return to it
         run: |
           old="$RUNNER_TEMP/a-setup-0.1.5.exe"
-          curl -fsSL --retry 3 -o "$old" https://github.com/Cyronius/terminal-chat/releases/download/v0.1.5/a-setup-0.1.5.exe
+          curl -fsSL --retry 3 -o "$old" https://github.com/Cyronius/type-a/releases/download/v0.1.5/a-setup-0.1.5.exe
           echo "21b116f72d11c01028dcfae91d5a5f133bfe7e38608ac490cb5ce71214a41a77  $(cygpath -u "$old")" | sha256sum -c -
           bash packaging/blood/return.sh "$(cygpath -u "$old")" "$PWD"/packaging/windows/a-setup-*.exe
       - uses: actions/upload-artifact@v7
@@ -198,7 +198,7 @@ jobs:
           version=${version#a }
           grep -qx "_version=$version" packaging/arch/PKGBUILD.blood
           runuser -u builder -- env HOME=/home/builder bash -ec "
-            git archive --prefix=terminal-chat-$version/ -o packaging/arch/terminal-chat-$version.tar.gz HEAD
+            git archive --prefix=type-a-$version/ -o packaging/arch/type-a-$version.tar.gz HEAD
             cp ~/blood/blood-*.tar.gz blood/syntax/c/download/*.crate packaging/arch
             cd packaging/arch
             makepkg --noconfirm -p PKGBUILD.blood
@@ -206,7 +206,7 @@ jobs:
       - name: Install, update from the Rust release, and return to it
         run: |
           old=/tmp/a-terminal-0.1.5-1-x86_64.pkg.tar.zst
-          curl -fsSL --retry 3 -o "$old" https://github.com/Cyronius/terminal-chat/releases/download/v0.1.5/a-terminal-0.1.5-1-x86_64.pkg.tar.zst
+          curl -fsSL --retry 3 -o "$old" https://github.com/Cyronius/type-a/releases/download/v0.1.5/a-terminal-0.1.5-1-x86_64.pkg.tar.zst
           echo "ca10b4b092b53a561c00a3ea1fae4a65582aed6627b07b23ea1f822aaaf343a9  $old" | sha256sum -c -
           bash packaging/blood/return.sh "$old" "$(ls "$PWD"/packaging/arch/a-terminal-*.pkg.tar.zst)"
           test ! -e /usr/bin/a
@@ -234,4 +234,4 @@ jobs:
         run: |
           cd files
           sha256sum * > SHA256SUMS
-          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --draft --title "a ${GITHUB_REF_NAME#v}" --generate-notes *
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --draft --title "Type-A ${GITHUB_REF_NAME#v}" --generate-notes *

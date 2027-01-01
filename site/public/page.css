@@ -12,6 +12,7 @@ a { color: var(--text); text-decoration-color: var(--red); text-underline-offset
 a:hover { color: var(--red); }
 :focus-visible { outline: 2px solid var(--red); outline-offset: 3px; }
 b { font-weight: 600; color: var(--red); }
+.name { margin: 0 0 1rem; color: var(--muted); }
 h1 { margin: 0; font-weight: 300; font-size: clamp(2.1rem, 8vw, 5rem); line-height: 1.05; letter-spacing: -.045em; text-wrap: balance; }
 h1 b { font-weight: 700; }
 .what { max-width: 62ch; margin: 1.5rem 0 2.25rem; color: var(--muted); text-wrap: pretty; }

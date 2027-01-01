@@ -28,7 +28,7 @@
 ## Requirements
 
 ### ASK-PERM-PARSE: The check understands the command
-**Applies to:** terminal-chat
+**Applies to:** type-a
 **Verification:** test
 
 `a` parses each command as Bash or PowerShell and checks every program in it.
@@ -38,7 +38,7 @@
 - A deny rule wins over all other rules.
 
 ### ASK-PERM-READ: Read-only commands do not ask
-**Applies to:** terminal-chat
+**Applies to:** type-a
 **Verification:** test
 
 - A built-in list has the program, its subcommand and the options that are safe. `find` is on the list, but `find -delete` and `find -exec` are not.
@@ -47,7 +47,7 @@
 - `read_only = false` in the config file turns this off.
 
 ### ASK-PERM-SCOPE: Five answers
-**Applies to:** terminal-chat
+**Applies to:** type-a
 **Verification:** test
 
 | Answer | Valid until |
@@ -64,7 +64,7 @@
 - `a --permissions` lists the saved rules and removes the ones you select.
 
 ### ASK-SKILLS: Skills
-**Applies to:** terminal-chat
+**Applies to:** type-a
 **Verification:** test
 
 - Skills load from `.agents/skills` and `.claude/skills`, in the project and in the home folder. The project wins when two names are equal.
@@ -74,7 +74,7 @@
 - A skill gives no permissions, even if its file asks for them.
 
 ### ASK-MCP: MCP servers
-**Applies to:** terminal-chat
+**Applies to:** type-a
 **Verification:** test
 
 - The wizard shows the servers that Claude Code, Codex and OpenCode already use. All are off at first.
@@ -84,7 +84,7 @@
 - Only a limited number of tools goes to the model. Small models fail when they see too many.
 
 ### ASK-SUGGEST (changed): Use a suggested command
-**Applies to:** terminal-chat
+**Applies to:** type-a
 **Verification:** test
 
 - When an answer contains one command, the prompt shows it dim, with `[Tab]` after it.
@@ -94,7 +94,7 @@
 - The model sends the command separately from the text. With llama.cpp, a grammar makes sure that it is valid for the current shell. With other engines, the parser of ASK-PERM-PARSE checks it.
 
 ### ASK-COMPACT: Shorter history
-**Applies to:** terminal-chat
+**Applies to:** type-a
 **Verification:** test
 
 In this order, until the history fits:
@@ -105,7 +105,7 @@ In this order, until the history fits:
 5. Summarize old turns with the current model.
 
 ### ASK-ENGINE: Engine choice
-**Applies to:** terminal-chat
+**Applies to:** type-a
 **Verification:** manual
 
 - The wizard asks for the engine before the model. The best one for this computer is already selected, so Enter is sufficient.
@@ -131,7 +131,7 @@ Lemonade is a manager that downloads and starts llama.cpp, gufo and FastFlowLM i
 LM Studio and Ollama stay as they are: `a` finds them and uses them.
 
 ### ASK-UNIX: Linux and Mac
-**Applies to:** terminal-chat
+**Applies to:** type-a
 **Verification:** test
 
 The recorder works in Bash and Zsh on Linux and Mac, with the same checks as on Windows. Fish comes later.

@@ -3,7 +3,7 @@ name = "a"
 version = "0.1.5"
 edition = "2021"
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/Cyronius/terminal-chat"
+repository = "https://github.com/Cyronius/type-a"
 publish = false
 
 [dependencies]

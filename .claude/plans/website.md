@@ -1,6 +1,6 @@
 # Website with a demo of `a` in the browser
 
-**Status:** the page with a GIF is in `site/public`, and `.github/workflows/pages.yml` puts it online at `cyronius.github.io/terminal-chat`. The interactive demo in `blood/` waits until a real shell can replace it
+**Status:** the page with a GIF is in `site/public`, and `.github/workflows/pages.yml` puts it online at `cyronius.github.io/type-a`. The interactive demo in `blood/` waits until a real shell can replace it
 **Date:** 2026-12-28
 **Parent plan:** `ask-terminal-assistant.md`
 **Spec impact:** adds `ASK-SITE` and `ASK-DEMO`. No change to the program.
@@ -22,7 +22,7 @@ The rest of this plan describes the interactive demo.
 
 ## Goal
 
-A page at `cyronius.github.io/terminal-chat`. A visitor types in a small Unix-like terminal and sees in one minute why `a` is useful. No install, no account and no server.
+A page at `cyronius.github.io/type-a`. A visitor types in a small Unix-like terminal and sees in one minute why `a` is useful. No install, no account and no server.
 
 ## Decisions
 
@@ -64,7 +64,7 @@ The rules of `a` (timeline, `clear`, the size limit, the command check) must not
 ## Requirements
 
 ### ASK-SITE: The page
-**Applies to:** terminal-chat
+**Applies to:** type-a
 **Verification:** manual
 
 - The text, install steps and download links work with WebAssembly and JavaScript turned off.
@@ -74,7 +74,7 @@ The rules of `a` (timeline, `clear`, the size limit, the command check) must not
 - It uses no tracking and no fonts from other servers.
 
 ### ASK-DEMO: The terminal in the page
-**Applies to:** terminal-chat
+**Applies to:** type-a
 **Verification:** test
 
 - The three stories work from start to end, also with other correct commands between the steps.

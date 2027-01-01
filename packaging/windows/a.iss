@@ -1,11 +1,11 @@
-; The Windows installer of `a`. Build: iscc /DVersion=0.1.0 /DExe=path\a.exe a.iss
+; The Windows installer of Type-A. Build: iscc /DVersion=0.1.0 /DExe=path\a.exe a.iss
 [Setup]
 AppId={{6E0B3C0A-1F0B-4C57-9C0E-6B0F6D9B5A41}
-AppName=a
+AppName=Type-A
 AppVersion={#Version}
-AppVerName=a {#Version}
+AppVerName=Type-A {#Version}
 AppPublisher=Cyronius
-AppPublisherURL=https://github.com/Cyronius/terminal-chat
+AppPublisherURL=https://github.com/Cyronius/type-a
 DefaultDirName={localappdata}\Programs\a
 PrivilegesRequired=lowest
 ArchitecturesAllowed=x64compatible

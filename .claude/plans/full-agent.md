@@ -28,7 +28,7 @@ a -a                               short form
 ## Requirements
 
 ### ASK-AGENT: Open the agent
-**Applies to:** terminal-chat
+**Applies to:** type-a
 **Verification:** manual
 
 - `a --agent` opens a prompt that stays open for more than one turn. Esc stops the current step. Ctrl+D or `/exit` returns to the shell.
@@ -38,7 +38,7 @@ a -a                               short form
 - With no model set up, the wizard opens first.
 
 ### ASK-AGENT-HANDOFF: Open another agent
-**Applies to:** terminal-chat
+**Applies to:** type-a
 **Verification:** test
 
 `a --agent @claude` starts that agent's own interface.
@@ -54,7 +54,7 @@ a -a                               short form
 | `opencode` | `opencode --prompt "<prompt>"` |
 
 ### ASK-AGENT-TOOLS: Tools of the built-in agent
-**Applies to:** terminal-chat
+**Applies to:** type-a
 **Verification:** test
 
 | Tool | Asks first |
@@ -68,7 +68,7 @@ a -a                               short form
 - The agent stops after 25 steps and asks if it must continue.
 
 ### ASK-AGENT-PERMISSION: Permission
-**Applies to:** terminal-chat
+**Applies to:** type-a
 **Verification:** test
 
 - Each request shows the exact command or diff. The answers are: once, always in this session, or no.
@@ -78,7 +78,7 @@ a -a                               short form
 - A command or a file tool never leaves the project through a link without a question. This is also true for `..` after a link, for `*` that matches a link, and for a link without a target.
 
 ### ASK-AGENT-EXTEND: Skills and MCP
-**Applies to:** terminal-chat
+**Applies to:** type-a
 **Verification:** manual
 
 - Skills load from `.agents/skills` and `.claude/skills`, in the project and in the home folder. The model first sees only names and descriptions.

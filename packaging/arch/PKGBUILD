@@ -4,7 +4,7 @@ pkgver=0.1.5
 pkgrel=1
 pkgdesc="An AI assistant inside your normal terminal"
 arch=(x86_64)
-url="https://github.com/Cyronius/terminal-chat"
+url="https://github.com/Cyronius/type-a"
 license=('MIT OR Apache-2.0')
 depends=(glibc libgcc)
 makedepends=(cargo python)
@@ -13,23 +13,23 @@ conflicts=(a)
 install=a-terminal.install
 # makepkg adds C flags for link-time optimization, and the Rust linker cannot read those files.
 options=(!lto !debug)
-source=("terminal-chat-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
+source=("type-a-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
 sha256sums=(SKIP)
 
 prepare() {
-  cd "terminal-chat-$pkgver"
+  cd "type-a-$pkgver"
   cargo fetch --locked --target x86_64-unknown-linux-gnu
 }
 
 build() {
-  cd "terminal-chat-$pkgver"
+  cd "type-a-$pkgver"
   export CARGO_TARGET_DIR=target
   cargo build --frozen --release
   python packaging/licenses.py THIRD-PARTY-LICENSES.txt x86_64-unknown-linux-gnu
 }
 
 package() {
-  cd "terminal-chat-$pkgver"
+  cd "type-a-$pkgver"
   install -Dm755 target/release/a -t "$pkgdir/usr/bin"
   install -Dm644 LICENSE-MIT LICENSE-APACHE THIRD-PARTY-LICENSES.txt -t "$pkgdir/usr/share/licenses/$pkgname"
   install -Dm644 README.md -t "$pkgdir/usr/share/doc/$pkgname"

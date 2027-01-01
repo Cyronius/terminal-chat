@@ -6,7 +6,7 @@ pkgver=${_version//-/}
 pkgrel=1
 pkgdesc="An AI assistant inside your normal terminal"
 arch=(x86_64)
-url="https://github.com/Cyronius/terminal-chat"
+url="https://github.com/Cyronius/type-a"
 license=('MIT OR Apache-2.0')
 depends=(glibc)
 makedepends=(clang git lld python)
@@ -17,7 +17,7 @@ install=a-terminal.install
 options=(!buildflags !lto !debug)
 _blood=blood-0.0.28-linux-x86_64.tar.gz
 _parsers=(tree-sitter-0.26.13 tree-sitter-bash-0.25.1 tree-sitter-powershell-0.26.6)
-source=("terminal-chat-$_version.tar.gz::$url/archive/refs/tags/v$_version.tar.gz"
+source=("type-a-$_version.tar.gz::$url/archive/refs/tags/v$_version.tar.gz"
         "https://github.com/anomalyco/blood/releases/download/v0.0.28/$_blood"
         "https://static.crates.io/crates/tree-sitter/tree-sitter-0.26.13.crate"
         "https://static.crates.io/crates/tree-sitter-bash/tree-sitter-bash-0.25.1.crate"
@@ -35,10 +35,10 @@ _env() {
 
 prepare() {
   _env
-  mkdir -p compiler "terminal-chat-$_version/blood/syntax/c/download"
+  mkdir -p compiler "type-a-$_version/blood/syntax/c/download"
   cp "$_blood" compiler
-  cp "${_parsers[@]/%/.crate}" "terminal-chat-$_version/blood/syntax/c/download"
-  cd "terminal-chat-$_version"
+  cp "${_parsers[@]/%/.crate}" "type-a-$_version/blood/syntax/c/download"
+  cd "type-a-$_version"
   # Blood refuses a cache inside a Git folder, and this package can be built in one.
   git init -q
   bash packaging/blood/get-blood.sh "$srcdir/compiler"
@@ -49,14 +49,14 @@ prepare() {
 
 build() {
   _env
-  cd "terminal-chat-$_version/blood"
+  cd "type-a-$_version/blood"
   "$srcdir/compiler/blood" build app.main --release --offline -o ../a
   cd ..
   python packaging/blood/licenses.py THIRD-PARTY-LICENSES.txt "$srcdir/compiler" blood/syntax/c/download
 }
 
 package() {
-  cd "terminal-chat-$_version"
+  cd "type-a-$_version"
   install -Dm755 a -t "$pkgdir/usr/bin"
   install -Dm644 LICENSE-MIT LICENSE-APACHE THIRD-PARTY-LICENSES.txt -t "$pkgdir/usr/share/licenses/$pkgname"
   install -Dm644 README.md -t "$pkgdir/usr/share/doc/$pkgname"

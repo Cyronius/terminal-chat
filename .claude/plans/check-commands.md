@@ -14,7 +14,7 @@ In the model tests, small models wrote commands and options that do not exist: `
 A quick question has no tools, so the model cannot check anything itself. `a` must do it. The agent has tools, so a skill can tell it what to do.
 
 ### ASK-CHECK: `a` checks the command in an answer
-**Applies to:** terminal-chat
+**Applies to:** type-a
 **Verification:** test
 
 **Acceptance criteria:**
@@ -39,7 +39,7 @@ A quick question has no tools, so the model cannot check anything itself. `a` mu
 `--help` runs a program, and a quick question must never run anything that can change the system. For that reason, unknown programs are not started.
 
 ### ASK-CHECK-FORMAT: The model can write only commands that exist
-**Applies to:** terminal-chat
+**Applies to:** type-a
 **Verification:** test
 
 Constrained decoding: the engine blocks every word that the format does not allow.
@@ -72,7 +72,7 @@ In llama.cpp the limit takes no visible time. In gufo a second try takes 13 to 1
 - gufo writes only about 6 tokens per second with a limit. For that reason, its first answer has none.
 
 ### ASK-CHECK-SKILL: A skill for the agent
-**Applies to:** terminal-chat
+**Applies to:** type-a
 **Verification:** manual
 
 A short skill in `skills/check-commands/SKILL.md`, built into `a` and always loaded for the agent. It tells the agent to check a program or option that it does not know, and to look at the result after a change.

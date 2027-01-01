@@ -28,13 +28,13 @@ A version tag on GitHub builds both installers and puts them on a release page. 
 ## Requirements
 
 ### ASK-CLEAN: No old session folders
-**Applies to:** terminal-chat
+**Applies to:** type-a
 **Verification:** test
 
 At each start, `a` deletes the folders of sessions whose process no longer runs. It does not touch the folder of a session that runs.
 
 ### ASK-STARTUP: Start with each shell
-**Applies to:** terminal-chat
+**Applies to:** type-a
 **Verification:** test
 
 `a --startup on` adds a marked block to the startup file of each shell that it finds. `a --startup off` removes exactly that block.
@@ -48,7 +48,7 @@ At each start, `a` deletes the folders of sessions whose process no longer runs.
 - On Linux, the setup wizard asks once if `a` must start with each shell. The answer "no" is saved. On Windows it does not ask, because `a` has its own entry in Windows Terminal.
 
 ### ASK-INIT (changed): The current shell is the parent program
-**Applies to:** terminal-chat
+**Applies to:** type-a
 **Verification:** manual
 
 - `a --init` starts the shell that called it. PowerShell opened from Git Bash gets PowerShell, and Zsh opened from Bash gets Zsh.
@@ -56,7 +56,7 @@ At each start, `a` deletes the folders of sessions whose process no longer runs.
 - A program that was opened from a session, such as an editor, gives its terminals their own sessions. The variables of the first session do not count there.
 
 ### ASK-PACKAGE-WINDOWS: The Windows installer
-**Applies to:** terminal-chat
+**Applies to:** type-a
 **Verification:** manual
 
 - It installs `a.exe` in `%LOCALAPPDATA%\Programs\a` and adds that folder to the PATH of the user.
@@ -67,7 +67,7 @@ At each start, `a` deletes the folders of sessions whose process no longer runs.
 - The uninstaller runs `a --startup off`, then removes the program and the PATH entry. It asks before it removes settings and downloaded models.
 
 ### ASK-PACKAGE-OMARCHY: The Omarchy package
-**Applies to:** terminal-chat
+**Applies to:** type-a
 **Verification:** manual
 
 - It installs `/usr/bin/a` and the license.
@@ -75,7 +75,7 @@ At each start, `a` deletes the folders of sessions whose process no longer runs.
 - `pacman -R a-terminal` leaves nothing outside the home folder. The startup block then does nothing.
 
 ### ASK-RELEASE: Build on a tag
-**Applies to:** terminal-chat
+**Applies to:** type-a
 **Verification:** manual
 
 - A tag `v0.1.0` starts the build. The build stops if the tag is not the version in `Cargo.toml`.
